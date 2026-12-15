@@ -404,3 +404,45 @@ async fn revocation_expiry_and_pat_are_not_invitation_authority() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn open_registration_creates_ordinary_accounts_only_after_setup() {
+    let (_cluster, db) = Cluster::new().await;
+    let operator = secret();
+    let router = app_router(
+        prepare_app(db.clone(), bootstrap_digest(&operator))
+            .await
+            .unwrap(),
+    );
+    const REGISTER: &str = "/api/v1/register";
+    // Before setup: refused, and setup is not pre-empted.
+    let early = call(&router, "POST", REGISTER, None, json!({"username":"early","password":PASSWORD})).await;
+    assert_eq!(early.status(), StatusCode::FORBIDDEN);
+    let setup = Request::post("/api/v1/setup")
+        .header("content-type", "application/json")
+        .header(BOOTSTRAP_HEADER, operator)
+        .body(Body::from(json!({"username":"owner","password":PASSWORD}).to_string()))
+        .unwrap();
+    assert_eq!(router.clone().oneshot(setup).await.unwrap().status(), StatusCode::CREATED);
+    let admin = login(&router, "owner").await;
+
+    // Validation.
+    assert_eq!(call(&router, "POST", REGISTER, None, json!({"username":"short","password":"x"})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(call(&router, "POST", REGISTER, None, json!({"username":"Bad Name","password":PASSWORD})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(call(&router, "POST", REGISTER, None, json!({"username":"x","password":PASSWORD,"admin":true})).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Success creates a non-admin account with no repos.
+    json_at(call(&router, "POST", REGISTER, None, json!({"username":"member","password":PASSWORD})).await, StatusCode::CREATED).await;
+    let member = login(&router, "member").await;
+    let me = json_at(call(&router, "GET", "/api/v1/me", Some(&member), Value::Null).await, StatusCode::OK).await;
+    assert_eq!(me["can_manage_account_invites"], false);
+    assert_eq!(call(&router, "GET", INVITES, Some(&member), Value::Null).await.status(), StatusCode::FORBIDDEN);
+
+    // Existing usernames (including the admin) and invite-reserved usernames conflict.
+    assert_eq!(call(&router, "POST", REGISTER, None, json!({"username":"member","password":PASSWORD})).await.status(), StatusCode::CONFLICT);
+    assert_eq!(call(&router, "POST", REGISTER, None, json!({"username":"owner","password":PASSWORD})).await.status(), StatusCode::CONFLICT);
+    let invitation = issue(&router, &admin, "reserved").await;
+    assert_eq!(call(&router, "POST", REGISTER, None, json!({"username":"reserved","password":PASSWORD})).await.status(), StatusCode::CONFLICT);
+    assert_eq!(redeem(&router, "reserved", &invitation).await.status(), StatusCode::CREATED);
+    db.close().await;
+}

@@ -293,7 +293,7 @@ export default function Home() {
           <MotionSection className="account-card" aria-labelledby="account-title">
             <AuthEmblem><FlowStateMark /></AuthEmblem>
             {setupRequired && <p className="account-context">Khusus operator</p>}
-            <h1 id="account-title" ref={authTitle} tabIndex={-1}>{setupRequired ? "Setup instalasi FlowState" : showInviteRegistration ? "Aktifkan akun undangan" : "Masuk ke FlowState"}</h1>
+            <h1 id="account-title" ref={authTitle} tabIndex={-1}>{setupRequired ? "Setup instalasi FlowState" : showInviteRegistration ? "Daftar akun" : "Masuk ke FlowState"}</h1>
             {!setupRequired && showInviteRegistration ? <InviteRegistration
               onBack={() => setShowInviteRegistration(false)}
               onCreated={createdUsername => {
@@ -313,10 +313,10 @@ export default function Home() {
               {notice && <p className="message success" role="status">{notice}</p>}
               <MotionButton className="primary-button" type="submit" aria-label={setupRequired ? "Buat akun pemilik" : "Masuk ke FlowState"} disabled={busy}>{busy ? "Memproses…" : setupRequired ? "Buat akun pemilik" : "Masuk"}<Icon name="arrowRight" /></MotionButton>
             </form>
-            <p className="account-footnote"><Icon name="shield" />{setupRequired ? "Pendaftaran publik ditutup setelah setup." : "Sesi hanya disimpan di halaman ini."}</p>
+            <p className="account-footnote"><Icon name="shield" />{setupRequired ? "Pendaftaran akun dibuka setelah setup selesai." : "Sesi hanya disimpan di halaman ini."}</p>
             {!setupRequired && <button type="button" className="text-button" disabled={busy} onClick={() => {
               setError(""); setNotice(""); setPassword(""); setShowInviteRegistration(true);
-            }}>Pakai kode undangan</button>}
+            }}>Daftar akun baru</button>}
             </>}
             <p className="account-docs-link"><a href="/docs">Baca dokumentasi</a></p>
           </MotionSection>

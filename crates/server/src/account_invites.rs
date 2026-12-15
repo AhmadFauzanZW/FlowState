@@ -34,6 +34,48 @@ pub(super) struct Redemption {
     invite_code: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Registration {
+    username: String,
+    password: String,
+}
+
+/// Open self-registration: creates an ordinary (non-admin) account with no repo access.
+/// Requires a completed installation so it can never pre-empt first-owner setup.
+pub(super) async fn register(
+    State(app): State<App>,
+    Json(body): Json<Registration>,
+) -> Result<impl IntoResponse> {
+    if !slug(&body.username) || !(12..=256).contains(&body.password.len()) {
+        return Err(BAD);
+    }
+    let _permit = REDEMPTION_JOBS.try_acquire().map_err(|_| busy())?;
+    let password_hash = hash_new_password(&app, body.password).await?;
+    let mut tx = app.db.begin().await?;
+    if lock_admin(&mut tx).await?.is_none() {
+        return Err(UNAVAILABLE);
+    }
+    // A username reserved by a live invitation stays reserved for its invitee.
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_invites WHERE username=$1 AND expires_at > clock_timestamp())",
+    )
+    .bind(&body.username)
+    .fetch_one(&mut *tx)
+    .await?;
+    if reserved {
+        return Err(CONFLICT);
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO accounts(username,password_hash,id,is_installation_admin) VALUES($1,$2,$3,false) ON CONFLICT (username) DO NOTHING"
+    ).bind(&body.username).bind(password_hash).bind(&secret()[..32]).execute(&mut *tx).await?.rows_affected();
+    if inserted == 0 {
+        return Err(CONFLICT);
+    }
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(json!({"username":body.username}))))
+}
+
 pub(super) async fn is_admin(app: &App, username: &str) -> Result<bool> {
     Ok(sqlx::query_scalar::<_, bool>(
         "SELECT is_installation_admin FROM accounts WHERE username=$1",
