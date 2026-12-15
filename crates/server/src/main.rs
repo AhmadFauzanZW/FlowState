@@ -441,6 +441,7 @@ fn app_router(app: App) -> Router {
         .route("/api/v1/account-invites",get(account_invites::list).post(account_invites::create))
         .route("/api/v1/account-invites/{invite_id}",axum::routing::delete(account_invites::revoke))
         .route("/api/v1/account-invites/redeem",post(account_invites::redeem))
+        .route("/api/v1/register",post(account_invites::register))
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::map_response(setup_no_store));
     let collaborators = Router::new()
