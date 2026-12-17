@@ -34,6 +34,26 @@ fn manifest(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 #[test]
+fn init_accepts_a_path_and_refuses_to_reinitialize() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let nested = root.join("fresh");
+    // Missing directories are created, like `git init <path>`.
+    assert!(flow(root, &["init", nested.to_str().unwrap()]).status.success());
+    assert!(nested.join(".forge/state.json").is_file());
+    // Existing content is preserved: init never deletes user files.
+    let existing = root.join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("keep.txt"), b"user").unwrap();
+    assert!(flow(root, &["init", "existing"]).status.success());
+    assert_eq!(fs::read(existing.join("keep.txt")).unwrap(), b"user");
+    // A second init on the same directory must fail instead of recreating objects.
+    let again = flow(&existing, &["init"]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already a FlowState workspace"));
+}
+
+#[test]
 fn commit_and_switch_reject_expansion_before_any_manifest_change() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

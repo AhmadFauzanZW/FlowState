@@ -245,11 +245,14 @@ fn allowed(
     replay: bool,
 ) -> Result<()> {
     let found = actual(w, path)?;
-    let ok = if !replay || old == new {
-        found.as_ref() == old
-    } else {
-        found.as_ref() == old || found.as_ref() == new
-    };
+    // A file that already matches the incoming blob is not a conflict, even on the first
+    // checkout of a clone (where `old` is the empty tree).
+    let ok = found.as_ref() == new
+        || if !replay || old == new {
+            found.as_ref() == old
+        } else {
+            found.as_ref() == old || found.as_ref() == new
+        };
     ensure!(ok, "checkout conflict at {path:?}; preserve local edits outside the workspace and investigate before retrying flow recover");
     Ok(())
 }
