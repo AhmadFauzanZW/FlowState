@@ -27,7 +27,11 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    Init,
+    Init {
+        /// Directory to initialize; defaults to the current directory.
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
     RepoCreate { name: String },
     Clone { repository: String, directory: PathBuf },
     Status,
@@ -76,6 +80,7 @@ impl Workspace {
         if fs::symlink_metadata(&meta).is_ok() {
             check_node(&meta, true)?;
             recovery::refuse_pending(&meta)?;
+            bail!("already a FlowState workspace");
         }
         fs::create_dir(&meta).context("cannot initialize .forge")?;
         fs::create_dir(meta.join("objects"))?;
@@ -393,7 +398,17 @@ fn is_ancestor(w: &Workspace, ancestor: &str, descendant: &str) -> Result<bool> 
 
 fn run(args: Args) -> Result<()> {
     match args.command {
-        Command::Init => { Workspace::init(&env::current_dir()?, None, None)?; println!("Initialized FlowState workspace"); }
+        Command::Init { path } => {
+            let root = match path {
+                Some(path) => {
+                    if fs::symlink_metadata(&path).is_err() { fs::create_dir_all(&path)?; }
+                    path
+                }
+                None => env::current_dir()?,
+            };
+            Workspace::init(&root, None, None)?;
+            println!("Initialized FlowState workspace");
+        }
         Command::RepoCreate { name } => {
             let api = Api::connect(args.server)?;
             let response: Value = api.send(Method::POST, "/api/v1/repos", Some(json!({"name":name})))?;
@@ -402,7 +417,10 @@ fn run(args: Args) -> Result<()> {
         Command::Clone { repository, directory } => {
             repo_path(&repository)?;
             let api = Api::connect(args.server)?;
-            fs::create_dir(&directory)?;
+            // An existing directory is allowed: checkout's preflight refuses to overwrite a
+            // local file that differs from the remote blob, so real conflicts still abort.
+            if fs::symlink_metadata(&directory).is_ok() { check_node(&directory, true)?; }
+            else { fs::create_dir(&directory)?; }
             let mut w = Workspace::init(&directory, Some(repository), Some(api.origin.to_string()))?;
             let head = download(&mut w, &api, "main")?;
             let mut after = w.state.clone();
@@ -537,7 +555,7 @@ fn run(args: Args) -> Result<()> {
                     };
                     println!("{}", serde_json::to_string_pretty(&response)?);
                 }
-                Command::Recover | Command::Init | Command::RepoCreate { .. } | Command::Clone { .. } => unreachable!(),
+                Command::Recover | Command::Init { .. } | Command::RepoCreate { .. } | Command::Clone { .. } => unreachable!(),
             }
         }
     }
