@@ -38,11 +38,17 @@ Or pass a FlowState workspace path directly:
 cargo run -- C:\path\to\workspace
 ```
 
-## Phase 2 capabilities
+## Capabilities
 
+### Local Workbench (Phases 0–2)
 - **Selective staging tree:** directory-first `Tree` with tri-state `Checkbox` (all / some / none staged per folder), live filter input, and **Tree / Flat** view toggle.
-- **Right-click context menu (`Shift+F10` supported):** Stage, Unstage, Discard Changes (two-step safety: staged files require Unstage before Discard; tracked unstaged paths show a confirmation dialog; untracked files are never deleted), Add to `.flowignore`, Reveal in File Manager, and Copy Relative Path.
+- **Right-click context menu (`Shift+F10` supported):** Stage, Unstage, Discard Changes (two-step safety: staged files require Unstage before Discard; tracked unstaged paths show a confirmation dialog; untracked files are never deleted; disabled items explain why), Add to `.flowignore`, Reveal in File Manager, and Copy Relative Path.
 - **Virtualized diff viewer:** powered by `gpui-component`'s `Diff` / `DiffState` with **Unified / Split** toggle, copy/select-all, and binary/oversize fallback guards.
-- **History & branches:** structured `flow log --json` history (author, relative timestamp, merge parent count), branch switcher, **+ Branch** dialog, ahead/behind badge (derived read-only from `head` vs `remote_head`), collapsible CLI log drawer, and pending `.forge/checkout.json` recovery banner.
-- **Safety boundary:** mutations delegate strictly to `flow` CLI under OS lock; diffs read `.forge/state.json` and `.forge/objects/*` read-only via `forge-core` (bounded reads, symlink refusal, object ID check).
-- **Deferred to Phase 3:** remote Push/Pull/Clone, PR panel, and `FORGE_TOKEN` credential UX (requires separate L2 security review).
+- **History & branches:** structured `flow log --json` history (author, relative timestamp, merge parent count), branch switcher, **+ Branch** dialog, ahead/behind badge (`head` vs `remote_head`), collapsible CLI log drawer, and pending `.forge/checkout.json` recovery banner.
+
+### Remote Sync & Pull Requests (Phase 3)
+- **RAM-only `FORGE_TOKEN`:** click **Token** in the top bar to enter a PAT/session token in a masked password dialog (`InputContentType::Password` + mask toggle). The token lives solely in process memory (never written to disk, workspace, CLI args, or logs), is zeroed on **Clear Token** / exit, and is redacted if echoed in subprocess output. Non-network commands strip `FORGE_TOKEN` from their child environment.
+- **Remote & Clone:** configure `origin` / `owner/name` via **Remote**, or **Clone** a repository straight into a chosen local folder. Server URLs must use HTTPS (or loopback HTTP for local development).
+- **Push / Pull:** delegates strictly to `flow --server <origin> push|pull` using the workspace's configured origin.
+- **PRs tab:** list, create, inspect (`status`, `source → target`, `changed_paths`, branch-protection review status), and merge pull requests with confirmation. Protected-branch approvals and web-session merges remain in `apps/web`.
+- **Security note:** review authentication/token handling and remote sync boundaries as L2 security-sensitive before production use.
