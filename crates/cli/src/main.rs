@@ -36,12 +36,26 @@ enum Command {
     },
     RepoCreate { name: String },
     Clone { repository: String, directory: PathBuf },
-    Status,
+    Status {
+        /// Output machine-readable JSON status including untracked files.
+        #[arg(long)]
+        json: bool,
+    },
     Recover,
     Add {
         /// Stage paths even if matched by .flowignore.
         #[arg(short, long)]
         force: bool,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Remove paths (files or directories) from staging without modifying working files.
+    Unstage {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Restore tracked paths (files or directories) to HEAD and clear them from staging.
+    Discard {
         #[arg(required = true)]
         paths: Vec<String>,
     },
@@ -54,7 +68,11 @@ enum Command {
         path: String,
     },
     Commit { #[arg(short, long)] message: String },
-    Log,
+    Log {
+        /// Output machine-readable JSON commit history.
+        #[arg(long)]
+        json: bool,
+    },
     Branch { name: Option<String> },
     Switch { name: String },
     Remote {
@@ -504,6 +522,85 @@ fn collect_dir_files(
     Ok(())
 }
 
+fn collect_untracked_files(
+    w: &Workspace,
+    rel_dir: &str,
+    tree: &Tree,
+    flowignore: &ignore::FlowIgnore,
+    out: &mut Vec<String>,
+    ignored_count: &mut usize,
+) -> Result<()> {
+    let dir_path = if rel_dir.is_empty() {
+        check_node(&w.root, true)?;
+        w.root.clone()
+    } else {
+        let (path, meta) = w.resolve_entry(rel_dir)?;
+        let meta = meta.context("directory not found")?;
+        validate_node(&meta, true)?;
+        path
+    };
+    let mut entries: Vec<_> = fs::read_dir(&dir_path)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 filename in directory"))?;
+        if name.eq_ignore_ascii_case(".forge") || name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        let is_dir = meta.is_dir();
+        validate_node(&meta, is_dir)?;
+        let child = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
+        if is_dir {
+            if flowignore.is_ignored(&child, true) && !flowignore.may_unignore_inside(&child) {
+                let child_prefix = format!("{child}/");
+                if !tree.keys().any(|k| k.starts_with(&child_prefix))
+                    && !w.state.staged.keys().any(|k| k.starts_with(&child_prefix))
+                {
+                    *ignored_count += 1;
+                    continue;
+                }
+            }
+            collect_untracked_files(w, &child, tree, flowignore, out, ignored_count)?;
+        } else {
+            validate_path(&child)?;
+            if tree.contains_key(&child) || w.state.staged.contains_key(&child) {
+                continue;
+            }
+            if flowignore.is_ignored(&child, false) {
+                *ignored_count += 1;
+                continue;
+            }
+            out.push(child);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_safe_parents(root: &Path, rel_path: &str) -> Result<PathBuf> {
+    validate_path(rel_path)?;
+    let mut cur = root.to_path_buf();
+    let mut parts = rel_path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        cur.push(part);
+        let is_dir = parts.peek().is_some();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => validate_node(&meta, is_dir)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if is_dir {
+                    fs::create_dir(&cur)?;
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(cur)
+}
+
+fn matches_prefix(path: &str, rel: &str) -> bool {
+    rel.is_empty() || path == rel || path.starts_with(&format!("{rel}/"))
+}
+
 fn download(w: &mut Workspace, api: &Api, want: &str) -> Result<Option<String>> {
     let remote = w.remote()?;
     let have: Vec<&str> = w.state.remote_heads.get(want).and_then(|head| head.as_deref()).into_iter().collect();
@@ -574,19 +671,53 @@ fn run(args: Args) -> Result<()> {
         command => {
             let mut w = Workspace::open()?;
             match command {
-                Command::Status => {
+                Command::Status { json: as_json } => {
                     let tree = w.tree(w.head())?;
-                    println!("On branch {}", w.state.branch);
-                    for path in w.state.staged.keys() { println!("staged {path}"); }
+                    let flowignore = ignore::FlowIgnore::load(&w.root)?;
+                    let mut staged = Vec::new();
+                    for (path, entry) in &w.state.staged {
+                        let kind = match entry {
+                            None => "delete",
+                            Some(_) if tree.contains_key(path) => "modify",
+                            Some(_) => "add",
+                        };
+                        staged.push(json!({"path": path, "kind": kind}));
+                    }
+                    let mut modified = Vec::new();
+                    let mut deleted = Vec::new();
                     for (path, id) in &tree {
                         if w.state.staged.contains_key(path) { continue; }
                         let file = w.file(path)?;
                         match fs::symlink_metadata(&file) {
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => println!("deleted {path}"),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => deleted.push(path.clone()),
                             Err(err) => return Err(err.into()),
-                            Ok(_) if Object::Blob(read_bounded(&file, MAX_BLOB)?).record()?.id != *id => println!("modified {path}"),
+                            Ok(_) if Object::Blob(read_bounded(&file, MAX_BLOB)?).record()?.id != *id => modified.push(path.clone()),
                             Ok(_) => (),
                         }
+                    }
+                    let mut untracked = Vec::new();
+                    let mut ignored_count = 0usize;
+                    collect_untracked_files(&w, "", &tree, &flowignore, &mut untracked, &mut ignored_count)?;
+                    if as_json {
+                        let remote_head = w.state.remote_heads.get(&w.state.branch).and_then(|h| h.as_deref());
+                        println!("{}", serde_json::to_string_pretty(&json!({
+                            "branch": w.state.branch,
+                            "head": w.head(),
+                            "remote": w.state.remote,
+                            "origin": w.state.origin,
+                            "remote_head": remote_head,
+                            "staged": staged,
+                            "modified": modified,
+                            "deleted": deleted,
+                            "untracked": untracked,
+                            "ignored_count": ignored_count,
+                        }))?);
+                    } else {
+                        println!("On branch {}", w.state.branch);
+                        for path in w.state.staged.keys() { println!("staged {path}"); }
+                        for path in &deleted { println!("deleted {path}"); }
+                        for path in &modified { println!("modified {path}"); }
+                        for path in &untracked { println!("untracked {path}"); }
                     }
                 }
                 Command::Add { force, paths } => {
@@ -664,6 +795,80 @@ fn run(args: Args) -> Result<()> {
                     }
                     w.save()?;
                 }
+                Command::Unstage { paths } => {
+                    let mut to_remove: Vec<String> = Vec::new();
+                    for raw in paths {
+                        let rel = normalize_add_path(&raw)?;
+                        let matched: Vec<_> = w.state.staged.keys()
+                            .filter(|k| matches_prefix(k, &rel))
+                            .cloned()
+                            .collect();
+                        ensure!(!matched.is_empty(), "no staged changes matching: {raw}");
+                        for key in matched {
+                            if !to_remove.contains(&key) {
+                                to_remove.push(key);
+                            }
+                        }
+                    }
+                    for key in &to_remove {
+                        w.state.staged.remove(key);
+                    }
+                    w.save()?;
+                    for key in to_remove {
+                        println!("unstaged {key}");
+                    }
+                }
+                Command::Discard { paths } => {
+                    ensure!(w.head().is_some(), "no commits yet; use `flow unstage` to unstage files");
+                    let tree = w.tree(w.head())?;
+                    let mut targets: Vec<String> = Vec::new();
+                    for raw in paths {
+                        let rel = normalize_add_path(&raw)?;
+                        let matched: Vec<_> = tree.keys()
+                            .filter(|k| matches_prefix(k, &rel))
+                            .cloned()
+                            .collect();
+                        ensure!(
+                            !matched.is_empty(),
+                            "no tracked files matching: {raw} (untracked files are never deleted by discard)"
+                        );
+                        for key in matched {
+                            if !targets.contains(&key) {
+                                targets.push(key);
+                            }
+                        }
+                    }
+                    let mut total_bytes = 0usize;
+                    let mut restored: Vec<(String, Vec<u8>, bool)> = Vec::new();
+                    for key in &targets {
+                        let id = &tree[key];
+                        let Object::Blob(bytes) = w.record(id)?.decode()? else {
+                            bail!("expected blob object for {key}");
+                        };
+                        charge_bytes(&mut total_bytes, bytes.len(), MAX_SNAPSHOT)?;
+                        let file = w.file(key)?;
+                        let unchanged = match fs::symlink_metadata(&file) {
+                            Ok(_) => Object::Blob(read_bounded(&file, MAX_BLOB)?).record()?.id == *id,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(err) => return Err(err.into()),
+                        };
+                        restored.push((key.clone(), bytes, unchanged));
+                    }
+                    let mut unstaged_count = 0usize;
+                    for (key, bytes, unchanged) in restored {
+                        if !unchanged {
+                            let target = ensure_safe_parents(&w.root, &key)?;
+                            atomic_write(&target, &bytes)?;
+                            println!("discarded {key}");
+                        }
+                        if w.state.staged.remove(&key).is_some() {
+                            unstaged_count += 1;
+                        }
+                    }
+                    if unstaged_count > 0 {
+                        w.save()?;
+                    }
+                }
                 Command::Ignore { command } => {
                     match command {
                         None | Some(IgnoreCommand::List) => {
@@ -737,15 +942,32 @@ fn run(args: Args) -> Result<()> {
                     w.save()?;
                     println!("Committed {id}");
                 }
-                Command::Log => {
+                Command::Log { json: as_json } => {
                     let mut head = w.head().map(str::to_owned);
                     let mut limit = 1000;
+                    let mut entries = Vec::new();
                     while let Some(id) = head {
                         ensure!(limit > 0, "history limit reached");
                         limit -= 1;
                         let commit = w.commit(&id)?;
-                        println!("{} {}", &id[..12], serde_json::to_string(&commit.message)?);
+                        if as_json {
+                            entries.push(json!({
+                                "id": id,
+                                "short_id": &id[..12],
+                                "parents": commit.parents,
+                                "author_id": commit.author_id,
+                                "username": commit.username,
+                                "display_name": commit.display_name,
+                                "timestamp": commit.timestamp,
+                                "message": commit.message,
+                            }));
+                        } else {
+                            println!("{} {}", &id[..12], serde_json::to_string(&commit.message)?);
+                        }
                         head = commit.parents.first().cloned();
+                    }
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
                     }
                 }
                 Command::Branch { name: None } => {
