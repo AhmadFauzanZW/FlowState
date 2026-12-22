@@ -169,6 +169,28 @@ export default function Home() {
     if (session.current === active) setRepositories(updated.items);
   }
 
+  async function handleRepositoryRenamed(oldRepo: Repository, newName: string) {
+    const active = session.current;
+    if (!active || active.token !== token) return;
+    const oldFullName = `${oldRepo.owner}/${oldRepo.name}`;
+    const newFullName = `${oldRepo.owner}/${newName}`;
+    setSelectedRepository(current => (current?.owner === oldRepo.owner && current?.name === oldRepo.name ? { ...current, name: newName } : current));
+    setPatRepository(current => (current === oldFullName ? newFullName : current));
+    setError("");
+    setNotice(`Repo ${oldFullName} diubah menjadi ${newFullName}. Di terminal lokal, jalankan: flow remote set ${newFullName}`);
+    try {
+      const [repoList, tokenList] = await Promise.all([
+        request<{ items: Repository[] }>("/api/v1/repos", token, { signal: active.controller.signal }),
+        request<{ items: PersonalToken[] }>("/api/v1/tokens", token, { signal: active.controller.signal }),
+      ]);
+      if (session.current !== active) return;
+      setRepositories(repoList.items);
+      setPersonalTokens(tokenList.items);
+    } catch {
+      if (session.current === active) setError("Nama repo berubah, tetapi daftar repo atau token gagal dimuat ulang.");
+    }
+  }
+
   async function handleRepositoryDeleted(deleted: Repository) {
     const active = session.current;
     if (!active || active.token !== token) return;
@@ -367,7 +389,7 @@ export default function Home() {
           <div className="workspace-content">
           {error && <p className="message error" role="alert">{error}</p>}
           {notice && <p className="message success" role="status">{notice}</p>}
-          {selectedRepository ? <RepoBrowser key={`${selectedRepository.owner}/${selectedRepository.name}`} repository={selectedRepository} token={token} canManage={selectedRepository.owner === user.username} onBack={() => setSelectedRepository(null)} onDeleted={handleRepositoryDeleted} /> : workspaceView === "repositories" ? <RepositoryOverview repositories={repositories} username={user.username} tokenCount={personalTokens.length} filter={repositoryFilter} onFilterChange={setRepositoryFilter} layout={repositoryLayout} onLayoutChange={setRepositoryLayout} onOpen={setSelectedRepository} onCreate={() => setShowRepositoryForm(value => !value)} onAccess={() => navigate("access")} onDocs={() => navigate("docs")} creating={showRepositoryForm} busy={busy} createButtonRef={repoToggleRef}>
+          {selectedRepository ? <RepoBrowser key={`${selectedRepository.owner}/${selectedRepository.name}`} repository={selectedRepository} token={token} canManage={selectedRepository.owner === user.username} onBack={() => setSelectedRepository(null)} onDeleted={handleRepositoryDeleted} onRenamed={handleRepositoryRenamed} /> : workspaceView === "repositories" ? <RepositoryOverview repositories={repositories} username={user.username} tokenCount={personalTokens.length} filter={repositoryFilter} onFilterChange={setRepositoryFilter} layout={repositoryLayout} onLayoutChange={setRepositoryLayout} onOpen={setSelectedRepository} onCreate={() => setShowRepositoryForm(value => !value)} onAccess={() => navigate("access")} onDocs={() => navigate("docs")} creating={showRepositoryForm} busy={busy} createButtonRef={repoToggleRef}>
             {showRepositoryForm && <MotionForm className="repo-composer" id="repo-composer" onSubmit={createRepository}><div><label htmlFor="repo-name">Nama repo baru</label><p>Repo baru hanya dapat diakses olehmu sampai kamu mengundang kolaborator.</p></div><div className="inline-form"><input id="repo-name" value={repoName} onChange={event => setRepoName(event.target.value.toLowerCase())} pattern={"[a-z0-9][a-z0-9_\\-]*"} maxLength={63} required placeholder="nama-repo" autoFocus /><MotionButton className="dark-button" disabled={busy}>Buat repo<Icon name="plus" /></MotionButton></div></MotionForm>}
           </RepositoryOverview> : workspaceView === "docs" ? <DocsContent headingId="workspace-docs-title" /> : workspaceView === "invitations" ? <MotionSection className="workspace-settings" aria-labelledby="inbox-title">
             <div className="page-heading"><div><h1 id="inbox-title">Undangan repo</h1><p>Undangan dari pemilik repo yang bisa kamu terima.</p></div></div>

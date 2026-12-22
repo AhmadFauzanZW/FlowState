@@ -15,7 +15,7 @@ type Entry = { name: string; path: string; type: "directory" | "file"; blob: str
 type Browse = { repository: { owner: string; name: string }; branch: string; head: string | null; path: string; breadcrumbs: { name: string; path: string }[]; entries: Entry[] };
 type Blob = { path: string; size: number; preview: { kind: "text"; encoding: "utf-8"; content: string } | { kind: "unavailable"; reason: "binary" | "too_large" } };
 type DirectoryState = { entries: Entry[]; loading: boolean; error: string };
-type Props = { repository: Repository; token: string; canManage: boolean; onBack: () => void; onDeleted: (repository: Repository) => Promise<void> };
+type Props = { repository: Repository; token: string; canManage: boolean; onBack: () => void; onDeleted: (repository: Repository) => Promise<void>; onRenamed: (repository: Repository, newName: string) => Promise<void> };
 
 async function getJson<T>(url: string, token: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(url, { headers: { authorization: `Bearer ${token}` }, cache: "no-store", signal });
@@ -26,9 +26,12 @@ async function getJson<T>(url: string, token: string, signal: AbortSignal): Prom
   return response.json() as Promise<T>;
 }
 
-export default function RepoBrowser({ repository, token, canManage, onBack, onDeleted }: Props) {
+export default function RepoBrowser({ repository, token, canManage, onBack, onDeleted, onRenamed }: Props) {
   const [view, setView] = useState<"code" | "pulls" | "settings">("code");
-  const [settingsView, setSettingsView] = useState<"collaborators" | "branches" | "danger">("collaborators");
+  const [settingsView, setSettingsView] = useState<"general" | "collaborators" | "branches" | "danger">("collaborators");
+  const [renameValue, setRenameValue] = useState(repository.name);
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState("");
   const [confirmRepo, setConfirmRepo] = useState("");
   const [deletePassword, setDeletePassword] = useState("");
   const [deleting, setDeleting] = useState(false);
@@ -60,6 +63,28 @@ export default function RepoBrowser({ repository, token, canManage, onBack, onDe
       setCloneNotice("Perintah clone disalin.");
     } catch {
       setCloneNotice("Clipboard tidak tersedia. Salin perintah di atas secara manual.");
+    }
+  }
+
+  async function submitRenameRepo(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const nextName = renameValue.trim().toLowerCase();
+    if (renaming || !nextName || nextName === repository.name) return;
+    setRenaming(true);
+    setRenameError("");
+    try {
+      await request(`${base}/rename`, token, {
+        method: "POST",
+        body: JSON.stringify({ name: nextName }),
+      });
+      await onRenamed(repository, nextName);
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        setRenameError(`Nama ${repository.owner}/${nextName} sudah digunakan.`);
+      } else {
+        setRenameError(cause instanceof Error ? cause.message : "Repositori gagal diubah namanya.");
+      }
+      setRenaming(false);
     }
   }
 
@@ -233,12 +258,24 @@ export default function RepoBrowser({ repository, token, canManage, onBack, onDe
         setSelectedFile(""); setBlob(null); setTreeRevision(current => current + 1);
       }} /> : view === "settings" && canManage ? <div className="repo-settings">
         <nav className="repo-settings-nav" aria-label="Pengaturan repo">
+          <button type="button" className="text-button" aria-current={settingsView === "general" ? "page" : undefined} onClick={() => { resetDeleteForm(); setRenameError(""); setRenameValue(repository.name); setSettingsView("general"); }}>General</button>
           <button type="button" className="text-button" aria-current={settingsView === "collaborators" ? "page" : undefined} onClick={() => { resetDeleteForm(); setSettingsView("collaborators"); }}>Collaborators</button>
           <button type="button" className="text-button" aria-current={settingsView === "branches" ? "page" : undefined} onClick={() => { resetDeleteForm(); setSettingsView("branches"); }}>Branches</button>
           <button type="button" className="text-button danger-nav" aria-current={settingsView === "danger" ? "page" : undefined} onClick={() => { setDeleteError(""); setSettingsView("danger"); }}>Danger zone</button>
         </nav>
         <div className="repo-settings-content">
-          {settingsView === "collaborators" ? <RepoCollaborators owner={repository.owner} name={repository.name} token={token} /> : settingsView === "branches" ? <RepoBranchSettings base={base} token={token} branches={branches} refsStatus={refsStatus} refreshBranches={refreshBranches} /> : <section className="token-composer danger-panel" aria-labelledby="delete-repo-title" aria-busy={deleting}>
+          {settingsView === "general" ? <section className="token-composer" aria-labelledby="rename-repo-title" aria-busy={renaming}>
+            <div className="repo-section-heading">
+              <h2 id="rename-repo-title">Ubah nama repositori</h2>
+            </div>
+            <p className="fine-print">Mengubah nama memperbarui alamat repositori dan token CLI aktif yang mengizinkan repo ini. Pada clone lokal, jalankan <code>flow remote set {repository.owner}/&lt;nama-baru&gt;</code> atau <code>flow connect</code> untuk menyelaraskan remote.</p>
+            <form className="form repo-action-form" onSubmit={submitRenameRepo}>
+              <label htmlFor="rename-repo-input">Nama repositori baru</label>
+              <input id="rename-repo-input" value={renameValue} onChange={event => setRenameValue(event.target.value.toLowerCase())} pattern="[a-z0-9][a-z0-9_\-]*" maxLength={63} autoComplete="off" spellCheck={false} required disabled={renaming} />
+              {renameError && <p className="message error" role="alert">{renameError}</p>}
+              <button type="submit" className="primary-button compact" disabled={renaming || !renameValue.trim() || renameValue.trim().toLowerCase() === repository.name}>{renaming ? "Menyimpan…" : "Simpan nama baru"}</button>
+            </form>
+          </section> : settingsView === "collaborators" ? <RepoCollaborators owner={repository.owner} name={repository.name} token={token} /> : settingsView === "branches" ? <RepoBranchSettings base={base} token={token} branches={branches} refsStatus={refsStatus} refreshBranches={refreshBranches} /> : <section className="token-composer danger-panel" aria-labelledby="delete-repo-title" aria-busy={deleting}>
             <div className="repo-section-heading">
               <h2 id="delete-repo-title">Hapus repositori</h2>
             </div>

@@ -41,7 +41,7 @@ pub(super) fn normalize_purge_path(raw: &str) -> Result<(String, bool, String)> 
     Ok((trimmed.to_owned(), dir_only, display))
 }
 
-fn read_line_prompt(prompt: &str) -> Result<String> {
+pub(super) fn read_line_prompt(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut line = String::new();
