@@ -99,12 +99,14 @@ In a repo, open **Settings → Branches** as the owner. Select a branch and choo
 
 ## CLI and current scope
 
-After build use `target/debug/flow` (`target\debug\flow.exe` on Windows), or an independently installed `flow`. `--server`/`FORGE_SERVER` selects an origin (default `http://127.0.0.1:8080`). Remote operations read `FORGE_TOKEN` from the environment; supply it securely, outside the workspace and shell history. No CLI login/logout or global credential store exists. Use a scoped PAT for routine CLI operations; `repo-create` exists but requires a session, so normal PAT-based onboarding creates the repo in the web UI first.
+After build use `target/debug/flow` (`target\debug\flow.exe` on Windows), or an independently installed `flow`. `--server`/`FORGE_SERVER` selects an origin (default `http://127.0.0.1:8080`). Remote operations resolve a token with precedence: non-empty `FORGE_TOKEN` environment variable first, then your OS credential store (Windows Credential Manager via DPAPI, or Unix `$XDG_CONFIG_HOME/flowstate/credentials.json` / `~/.config/flowstate/credentials.json` with `0700`/`0600` permissions, strictly outside `.forge/`). Run `flow login` (with `--server` / `FORGE_SERVER`) or `flow connect` to paste and verify a token via a hidden prompt; run `flow logout` to remove it. Use a scoped PAT for routine CLI operations; `repo-create` exists but requires a session, so normal PAT-based onboarding creates the repo in the web UI first.
 
 Command grammar (examples, not executed):
 
 ```text
 flow init [PATH]
+flow login
+flow logout
 flow connect [--repo OWNER/NAME]
 flow repo-create NAME
 flow rename NEW_NAME
@@ -132,7 +134,7 @@ flow pr merge NUMBER
 
 Create a branch with `branch NAME`, then `switch NAME`; there is no `switch -c`. `init [PATH]` creates the directory if missing and refuses to re-initialize an existing workspace. `clone` accepts an existing directory without overwriting conflicting local files. To attach an already-initialized workspace to an existing remote repo created in the web UI, run `flow connect --repo OWNER/REPO` (or `flow remote add OWNER/REPO`). If you committed locally before linking a remote, `flow push` automatically re-authors unpushed `local` commits with your verified `/api/v1/me` identity before uploading (updating local `.forge/objects/` and branch head only after the server accepts the push). `flow remote set OWNER/REPO` replaces the remote/origin and clears cached `remote_heads` when either changes.
 
-`connect` interactively initializes (if needed), validates and links your server URL + `owner/name` remote in `.forge/state.json`, verifies `FORGE_TOKEN` live via `/api/v1/me` when set (tokens are never saved to disk), and notes if `HEAD` contains `local`-authored commits that `push` will re-author. `rename` renames the repository on the server (requires owner web session token) and updates the local remote; after renaming on the website under `Settings -> General`, run `flow remote set OWNER/NEW_NAME` on other clones.
+`connect` interactively initializes (if needed), validates and links your server URL + `owner/name` remote in `.forge/state.json`, checks your existing token (`FORGE_TOKEN` env first, then OS credential store) against `/api/v1/me`, prompts for a hidden token when missing or rejected with `401` (saving only after `/api/v1/me` succeeds and warning if an env `FORGE_TOKEN` overrides the saved login), and notes if `HEAD` contains `local`-authored commits that `push` will re-author. `login` and `logout` manage the per-origin token in the OS credential store outside `.forge/`. `rename` renames the repository on the server (requires owner web session token) and updates the local remote; after renaming on the website under `Settings -> General`, run `flow remote set OWNER/NEW_NAME` on other clones.
 
 `status` shows tracked changes only (`staged`, `deleted`, `modified`) without scanning untracked files, keeping it fast when FlowState runs beside Git to track selected files (for example docs, changelogs, or `.env`). Pass `-u` / `--untracked` to include untracked files, or run `flow tracked` (alias `ls-files`) to list all files currently tracked (`HEAD` plus staged changes). `status --json` still includes `untracked` and `ignored_count` by default for desktop compatibility; pass `--tracked-only` to skip the walk in JSON mode.
 

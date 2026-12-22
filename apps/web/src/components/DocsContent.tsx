@@ -16,7 +16,9 @@ const sections = [
 
 const commands: [string, string][] = [
   ["flow init [PATH]", "Membuat workspace lokal baru (membuat folder bila belum ada)."],
-  ["flow connect [--repo OWNER/NAME]", "Wizard interaktif untuk menginisialisasi (bila perlu), menghubungkan URL server & repo ke .forge/state.json, memverifikasi FORGE_TOKEN bila sudah diatur, dan memberi tahu bila ada commit lokal sebelum remote."],
+  ["flow login", "Meminta token secara tersembunyi, memverifikasinya lewat /api/v1/me, lalu menyimpannya di credential store OS (di luar folder .forge/). Gunakan --server atau FORGE_SERVER untuk memilih server."],
+  ["flow logout", "Menghapus token tersimpan untuk server yang dipilih dari credential store OS."],
+  ["flow connect [--repo OWNER/NAME]", "Wizard interaktif untuk menginisialisasi (bila perlu), menghubungkan URL server & repo ke .forge/state.json, memverifikasi token yang ada, meminta token secara tersembunyi bila kosong atau 401, dan memberi tahu bila ada commit lokal sebelum remote."],
   ["flow rename NAMA_BARU", "Mengubah nama repo di server (memerlukan session token pemilik, bukan PAT) dan memperbarui remote lokal."],
   ["flow clone OWNER/REPO FOLDER", "Mengambil branch main dari server ke folder baru atau folder yang sudah ada (menolak menimpa file yang berbeda)."],
   ["flow remote [show | add | set] OWNER/REPO", "Melihat atau menghubungkan workspace lokal ke repo server. Hubungkan sebelum commit agar identitas penulis berasal dari server."],
@@ -63,10 +65,10 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
         <ol className="docs-steps">
           <li><strong>Buat repo.</strong> Buka <em>Repo → Repo baru</em>. Nama memakai huruf kecil, angka, <code>-</code> atau <code>_</code>, diawali huruf/angka, maksimal 63 karakter.</li>
           <li><strong>Buat token CLI.</strong> Buka <em>Akses → Buat token</em>, isi nama perangkat, pilih repo, izin token, dan masa berlaku. Salin secret saat itu juga karena hanya ditampilkan sekali.</li>
-          <li><strong>Atur server dan token di terminal.</strong> Masukkan token lewat input tersembunyi agar tidak tersimpan di riwayat shell. Ganti alamat server dengan alamat dari pengelola. Variabel hanya berlaku di jendela terminal tersebut.
-            <p className="docs-label">PowerShell (Windows PowerShell 5.1 atau 7)</p>
+          <li><strong>Simpan token atau atur variabel lingkungan.</strong> Cara termudah adalah menjalankan <code>flow connect</code> atau <code>flow login --server https://alamat-flowstate-anda</code> lalu menempelkan token pada input tersembunyi. Token disimpan aman di Windows Credential Manager (DPAPI) atau file JSON <code>0600</code> pada <code>$XDG_CONFIG_HOME/flowstate/credentials.json</code> / <code>~/.config/flowstate/credentials.json</code> (di Linux dan macOS, di luar folder repo). Untuk pemakaian sementara per terminal saja, Anda tetap bisa memakai <code>FORGE_TOKEN</code> (variabel ini diprioritaskan di atas login tersimpan).
+            <p className="docs-label">Alternatif sementara: PowerShell (Windows PowerShell 5.1 atau 7)</p>
             <Command label="Contoh PowerShell">{"$env:FORGE_SERVER = \"https://alamat-flowstate-anda\"\n$secret = Read-Host \"Token FlowState\" -AsSecureString\n$env:FORGE_TOKEN = [Net.NetworkCredential]::new(\"\", $secret).Password\nRemove-Variable secret"}</Command>
-            <p className="docs-label">Bash</p>
+            <p className="docs-label">Alternatif sementara: Bash</p>
             <Command label="Contoh Bash">{"export FORGE_SERVER=\"https://alamat-flowstate-anda\"\nread -rsp \"Token FlowState: \" FORGE_TOKEN && export FORGE_TOKEN"}</Command>
           </li>
           <li><strong>Clone, atau hubungkan folder yang sudah ada.</strong>
@@ -85,7 +87,7 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
           <li>Masa berlaku yang tersedia di web: 7, 30 atau 90 hari. Token kedaluwarsa harus diganti dengan token baru.</li>
           <li>Simpan token di password manager atau secret lokal. Jangan menaruhnya di repo, file workspace, screenshot atau log.</li>
           <li>Token yang tidak dipakai atau mungkin bocor harus dicabut di halaman <em>Akses</em>.</li>
-          <li>CLI membaca token hanya dari <code>FORGE_TOKEN</code>. Belum ada perintah <code>flow login</code> atau penyimpanan credential global.</li>
+          <li>Urutan pembacaan token CLI: variabel lingkungan <code>FORGE_TOKEN</code> (jika terisi) lebih diprioritaskan daripada token tersimpan dari <code>flow login</code> atau <code>flow connect</code>. Token tersimpan berada di Windows Credential Manager (DPAPI) atau file JSON <code>0600</code> pada <code>$XDG_CONFIG_HOME/flowstate/credentials.json</code> / <code>~/.config/flowstate/credentials.json</code> (Linux dan macOS), tidak pernah di dalam <code>.forge/</code>. Jalankan <code>flow logout</code> untuk menghapus login tersimpan.</li>
           <li>Login web berlaku maksimal 12 jam dan hanya disimpan di tab yang terbuka. Refresh atau menutup tab berarti login ulang.</li>
         </ul>
       </section>
@@ -172,14 +174,14 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
       <section id="docs-masalah" aria-labelledby="docs-masalah-title">
         <h2 id="docs-masalah-title">Pemecahan masalah</h2>
         <dl className="docs-faq">
-          <dt><code>cannot verify FORGE_TOKEN to re-author local commits</code> atau <code>401 Unauthorized</code></dt>
-          <dd>Token di variabel <code>FORGE_TOKEN</code> tidak valid, kedaluwarsa, dicabut, atau dibuat untuk server/repo berbeda. Buat token Write baru di halaman <em>Akses</em> lalu atur ulang <code>FORGE_TOKEN</code> di terminal. Commit lokal yang belum pernah di-push tetap aman dan akan otomatis diberi ulang identitas akun saat <code>flow push</code> berhasil.</dd>
+          <dt><code>cannot verify token to re-author local commits</code> atau <code>401 Unauthorized</code></dt>
+          <dd>Token yang aktif (dari <code>FORGE_TOKEN</code> atau login tersimpan) tidak valid, kedaluwarsa, dicabut, atau dibuat untuk server/repo berbeda. Buat token Write baru di halaman <em>Akses</em>, jalankan <code>flow connect</code> atau <code>flow login --server ...</code> untuk menempelkan token baru secara tersembunyi, dan bila <code>FORGE_TOKEN</code> lama masih terpasang di terminal, hapus dengan <code>Remove-Item Env:FORGE_TOKEN</code> (PowerShell) atau <code>unset FORGE_TOKEN</code> (Bash/Zsh). Commit lokal yang belum pernah di-push tetap aman dan akan otomatis diberi ulang identitas akun saat <code>flow push</code> berhasil.</dd>
           <dt><code>server does not match clone origin</code></dt>
           <dd>Workspace dibuat lewat <code>flow init</code> tanpa remote, atau alamat <code>FORGE_SERVER</code> berbeda. Hubungkan dengan <code>flow connect --repo OWNER/REPO</code> atau <code>flow remote set OWNER/REPO</code> sebelum commit dan push.</dd>
           <dt><code>path is ignored by .flowignore</code></dt>
           <dd>Path tersebut cocok dengan aturan di <code>.flowignore</code>. Cek dengan <code>flow ignore check PATH</code>, hapus aturannya dengan <code>flow ignore remove</code>, atau gunakan <code>flow add --force PATH</code> bila memang disengaja.</dd>
-          <dt><code>set FORGE_TOKEN for the selected server</code></dt>
-          <dd>Token belum diatur di terminal ini. Ulangi langkah pengaturan token pada Mulai cepat.</dd>
+          <dt><code>no token configured for ...</code></dt>
+          <dd>Belum ada token tersimpan atau <code>FORGE_TOKEN</code> untuk server ini. Jalankan <code>flow connect</code> atau <code>flow login --server ...</code>.</dd>
           <dt><code>resource not found</code> atau <code>valid credentials required</code></dt>
           <dd>Periksa nama <code>OWNER/REPO</code>, pastikan token mencakup repo tersebut dan belum kedaluwarsa atau dicabut.</dd>
           <dt><code>no staged changes</code></dt>
