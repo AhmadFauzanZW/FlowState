@@ -37,7 +37,7 @@ struct App {
     bootstrap_hash: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ApiError(StatusCode, &'static str, &'static str);
 type Result<T> = std::result::Result<T, ApiError>;
 const BAD: ApiError = ApiError(StatusCode::BAD_REQUEST, "invalid_request", "invalid input");
