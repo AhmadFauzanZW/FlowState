@@ -254,6 +254,90 @@ async fn create_repo(State(app): State<App>, headers: HeaderMap, Json(body): Jso
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({"owner":owner,"name":body.name,"default_branch":"main"}))))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteRepo {
+    confirm_repo: String,
+    password: String,
+}
+async fn require_owner_session<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    headers: &HeaderMap,
+    owner: &str,
+) -> Result<String> {
+    let Grant { username, pat } = grant_from(db, headers).await.map_err(|error| {
+        if error.0 == StatusCode::UNAUTHORIZED { MISSING } else { error }
+    })?;
+    if username != owner || pat.is_some() { return Err(MISSING); }
+    Ok(username)
+}
+async fn delete_repo(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((owner, name)): Path<(String, String)>,
+    Json(body): Json<DeleteRepo>,
+) -> Result<impl IntoResponse> {
+    let actor = require_owner_session(&app.db, &headers, &owner).await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM repositories WHERE owner=$1 AND name=$2)"
+    ).bind(&owner).bind(&name).fetch_one(&app.db).await?;
+    if !exists { return Err(MISSING); }
+    let repo = format!("{owner}/{name}");
+    if body.confirm_repo != repo { return Err(BAD); }
+    if body.password.is_empty() || body.password.len() > 256 { return Err(DENIED); }
+    let body_password = body.password;
+    purge::verify_account_password(&app, &actor, body_password).await?;
+    let _sync = app.sync_jobs.try_acquire().map_err(|_| busy())?;
+
+    let mut tx = lock_repo(&app, &owner, &name).await?;
+    let locked_actor = require_owner_session(&mut *tx, &headers, &owner).await?;
+    if locked_actor != actor { return Err(MISSING); }
+
+    // 0001_schema.sql has no ON DELETE CASCADE on pull_requests, refs, or objects.
+    // Deleting them first also cascades pr_approvals and branch_rules.
+    let deleted_prs = sqlx::query("DELETE FROM pull_requests WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?.rows_affected();
+    let deleted_refs = sqlx::query("DELETE FROM refs WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?.rows_affected();
+    let deleted_objects = sqlx::query("DELETE FROM objects WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?.rows_affected();
+
+    // Update first to lock referencing PAT rows under READ COMMITTED EPQ, then
+    // remove any token whose allowlist became empty so concurrent multi-repo
+    // deletes cannot leave zombie empty-allowlist tokens or stale grants.
+    let pruned_tokens = sqlx::query(
+        "UPDATE personal_tokens SET repositories = array_remove(repositories, $1) WHERE $1 = ANY(repositories)"
+    ).bind(&repo).execute(&mut *tx).await?.rows_affected();
+    let deleted_tokens = sqlx::query(
+        "DELETE FROM personal_tokens WHERE cardinality(repositories) = 0"
+    ).execute(&mut *tx).await?.rows_affected();
+
+    // Cascades repo_collaborators and branch_rule_events.
+    let deleted_repo = sqlx::query("DELETE FROM repositories WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?.rows_affected();
+    if deleted_repo == 0 { return Err(MISSING); }
+    tx.commit().await?;
+
+    eprintln!("{}", json!({
+        "event": "repo_deleted",
+        "actor": actor,
+        "repo": repo,
+        "deleted_objects": deleted_objects,
+        "deleted_refs": deleted_refs,
+        "deleted_prs": deleted_prs,
+        "deleted_tokens": deleted_tokens,
+        "pruned_tokens": pruned_tokens,
+    }));
+
+    Ok(Json(json!({
+        "repository": repo,
+        "deleted_objects": deleted_objects,
+        "deleted_refs": deleted_refs,
+        "deleted_prs": deleted_prs,
+        "deleted_tokens": deleted_tokens,
+        "pruned_tokens": pruned_tokens,
+    })))
+}
 async fn list_repos(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
     let Grant { username, pat } = grant(&app, &headers).await?;
     if pat.as_ref().is_some_and(|restrictions| !restrictions.allows_scope(false)) { return Err(DENIED); }
@@ -462,11 +546,16 @@ fn app_router(app: App) -> Router {
         .route("/api/v1/repos/{owner}/{name}/purge",post(purge::purge_path))
         .layer(DefaultBodyLimit::max(8192))
         .layer(axum::middleware::map_response(setup_no_store));
+    let delete_repo_route = Router::new()
+        .route("/api/v1/repos/{owner}/{name}/delete",post(delete_repo))
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(axum::middleware::map_response(setup_no_store));
     Router::new()
         .merge(invites)
         .merge(collaborators)
         .merge(protection)
         .merge(purge_route)
+        .merge(delete_repo_route)
         .route("/api/v1/setup/status",get(setup_status))
         .route("/api/v1/setup",post(setup).layer(axum::middleware::map_response(setup_no_store)))
         .route("/api/v1/tokens",get(list_tokens).post(create_token))
@@ -870,13 +959,17 @@ async fn create_token(State(app): State<App>, headers: HeaderMap, Json(mut body)
         if !slug(repo_owner) || !slug(name) { return Err(MISSING); }
     }
     let write = body.scopes.iter().any(|scope| scope == WRITE_SCOPE);
-    let accessible: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM unnest($2::text[]) AS selected(repo)
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED").execute(&mut *tx).await?;
+    let locked_repos: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.owner, r.name FROM unnest($2::text[]) AS selected(repo)
          JOIN repositories r ON (r.owner,r.name)=(split_part(selected.repo,'/',1),split_part(selected.repo,'/',2))
          WHERE r.owner=$1 OR EXISTS (SELECT 1 FROM repo_collaborators c
-              WHERE (c.owner,c.name,c.username)=(r.owner,r.name,$1) AND c.accepted AND (NOT $3 OR c.role='write'))"
-    ).bind(&owner).bind(&body.repositories).bind(write).fetch_one(&app.db).await?;
-    if accessible != body.repositories.len() as i64 { return Err(MISSING); }
+              WHERE (c.owner,c.name,c.username)=(r.owner,r.name,$1) AND c.accepted AND (NOT $3 OR c.role='write'))
+         ORDER BY r.owner, r.name
+         FOR SHARE OF r"
+    ).bind(&owner).bind(&body.repositories).bind(write).fetch_all(&mut *tx).await?;
+    if locked_repos.len() != body.repositories.len() { return Err(MISSING); }
     let token = format!("{PAT_PREFIX}{}", secret());
     let id = secret();
     let metadata: Value = sqlx::query_scalar(
@@ -885,7 +978,8 @@ async fn create_token(State(app): State<App>, headers: HeaderMap, Json(mut body)
          RETURNING jsonb_build_object('token_id',token_id,'name',name,'scopes',scopes,'repositories',repositories,'created_at',created_at,'expires_at',expires_at)"
     ).bind(&id[..32]).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&owner)
         .bind(name).bind(&body.scopes).bind(&body.repositories).bind(body.expires_in_days)
-        .fetch_one(&app.db).await?;
+        .fetch_one(&mut *tx).await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, [("cache-control","no-store")], Json(json!({"token":metadata,"token_value":token}))))
 }
 
