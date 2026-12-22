@@ -6,7 +6,7 @@ use reqwest::{blocking::Client, Method, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env, fs, io::{Read, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -37,10 +37,19 @@ enum Command {
     RepoCreate { name: String },
     Clone { repository: String, directory: PathBuf },
     Status {
-        /// Output machine-readable JSON status including untracked files.
+        /// Output machine-readable JSON status (includes untracked files unless --tracked-only is set).
         #[arg(long)]
         json: bool,
+        /// Include untracked files in plain-text status output.
+        #[arg(short = 'u', long, conflicts_with = "tracked_only")]
+        untracked: bool,
+        /// Skip scanning untracked files (default for plain-text status; opt-in for --json).
+        #[arg(long, conflicts_with = "untracked")]
+        tracked_only: bool,
     },
+    /// List files currently tracked by FlowState (HEAD plus staged changes).
+    #[command(alias = "ls-files")]
+    Tracked,
     Recover,
     Add {
         /// Stage paths even if matched by .flowignore.
@@ -715,9 +724,9 @@ fn run(args: Args) -> Result<()> {
         command => {
             let mut w = Workspace::open()?;
             match command {
-                Command::Status { json: as_json } => {
+                Command::Status { json: as_json, untracked: include_untracked, tracked_only } => {
                     let tree = w.tree(w.head())?;
-                    let flowignore = ignore::FlowIgnore::load(&w.root)?;
+                    let scan_untracked = include_untracked || (as_json && !tracked_only);
                     let mut staged = Vec::new();
                     for (path, entry) in &w.state.staged {
                         let kind = match entry {
@@ -741,7 +750,10 @@ fn run(args: Args) -> Result<()> {
                     }
                     let mut untracked = Vec::new();
                     let mut ignored_count = 0usize;
-                    collect_untracked_files(&w, "", &tree, &flowignore, &mut untracked, &mut ignored_count)?;
+                    if scan_untracked {
+                        let flowignore = ignore::FlowIgnore::load(&w.root)?;
+                        collect_untracked_files(&w, "", &tree, &flowignore, &mut untracked, &mut ignored_count)?;
+                    }
                     if as_json {
                         let remote_head = w.state.remote_heads.get(&w.state.branch).and_then(|h| h.as_deref());
                         println!("{}", serde_json::to_string_pretty(&json!({
@@ -762,6 +774,19 @@ fn run(args: Args) -> Result<()> {
                         for path in &deleted { println!("deleted {path}"); }
                         for path in &modified { println!("modified {path}"); }
                         for path in &untracked { println!("untracked {path}"); }
+                    }
+                }
+                Command::Tracked => {
+                    let tree = w.tree(w.head())?;
+                    let mut tracked: BTreeSet<String> = tree.into_keys().collect();
+                    for (path, entry) in &w.state.staged {
+                        match entry {
+                            Some(_) => { tracked.insert(path.clone()); }
+                            None => { tracked.remove(path); }
+                        }
+                    }
+                    for path in tracked {
+                        println!("{path}");
                     }
                 }
                 Command::Add { force, paths } => {
