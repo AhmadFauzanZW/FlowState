@@ -57,7 +57,7 @@ async fn require_owner_grant<'e>(
     Ok(username)
 }
 
-async fn verify_account_password(app: &App, username: &str, password: String) -> Result<()> {
+pub(super) async fn verify_account_password(app: &App, username: &str, password: String) -> Result<()> {
     let permit = app.password_jobs.clone().try_acquire_owned().map_err(|_| busy())?;
     let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE username=$1")
         .bind(username)

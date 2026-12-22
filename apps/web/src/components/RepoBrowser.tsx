@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { ApiRequestError, request } from "../app/request";
 import Icon from "./Icon";
 import CodeContent from "./CodeContent";
 import RawFileActions from "./RawFileActions";
@@ -14,7 +15,7 @@ type Entry = { name: string; path: string; type: "directory" | "file"; blob: str
 type Browse = { repository: { owner: string; name: string }; branch: string; head: string | null; path: string; breadcrumbs: { name: string; path: string }[]; entries: Entry[] };
 type Blob = { path: string; size: number; preview: { kind: "text"; encoding: "utf-8"; content: string } | { kind: "unavailable"; reason: "binary" | "too_large" } };
 type DirectoryState = { entries: Entry[]; loading: boolean; error: string };
-type Props = { repository: Repository; token: string; canManage: boolean; onBack: () => void };
+type Props = { repository: Repository; token: string; canManage: boolean; onBack: () => void; onDeleted: (repository: Repository) => Promise<void> };
 
 async function getJson<T>(url: string, token: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(url, { headers: { authorization: `Bearer ${token}` }, cache: "no-store", signal });
@@ -25,9 +26,14 @@ async function getJson<T>(url: string, token: string, signal: AbortSignal): Prom
   return response.json() as Promise<T>;
 }
 
-export default function RepoBrowser({ repository, token, canManage, onBack }: Props) {
+export default function RepoBrowser({ repository, token, canManage, onBack, onDeleted }: Props) {
   const [view, setView] = useState<"code" | "pulls" | "settings">("code");
-  const [settingsView, setSettingsView] = useState<"collaborators" | "branches">("collaborators");
+  const [settingsView, setSettingsView] = useState<"collaborators" | "branches" | "danger">("collaborators");
+  const [confirmRepo, setConfirmRepo] = useState("");
+  const [deletePassword, setDeletePassword] = useState("");
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const fullName = `${repository.owner}/${repository.name}`;
   const canWrite = canManage || repository.role === "write";
   const reduced = useMotionPreference();
   const [branch, setBranch] = useState(repository.default_branch);
@@ -54,6 +60,37 @@ export default function RepoBrowser({ repository, token, canManage, onBack }: Pr
       setCloneNotice("Perintah clone disalin.");
     } catch {
       setCloneNotice("Clipboard tidak tersedia. Salin perintah di atas secara manual.");
+    }
+  }
+
+  function resetDeleteForm() {
+    setConfirmRepo("");
+    setDeletePassword("");
+    setDeleteError("");
+  }
+
+  async function submitDeleteRepo(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (deleting || confirmRepo !== fullName || !deletePassword) return;
+    setDeleting(true);
+    setDeleteError("");
+    const password = deletePassword;
+    setDeletePassword("");
+    try {
+      await request(`${base}/delete`, token, {
+        method: "POST",
+        body: JSON.stringify({ confirm_repo: confirmRepo, password }),
+      });
+      await onDeleted(repository);
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.status === 401) {
+        setDeleteError("Password akun salah. Repositori tidak dihapus.");
+      } else if (cause instanceof ApiRequestError && cause.status === 429) {
+        setDeleteError("Server sedang sibuk. Coba lagi sebentar.");
+      } else {
+        setDeleteError(cause instanceof Error ? cause.message : "Repositori gagal dihapus.");
+      }
+      setDeleting(false);
     }
   }
   const treeHeaderRef = useRef<HTMLDivElement>(null);
@@ -187,8 +224,8 @@ export default function RepoBrowser({ repository, token, canManage, onBack }: Pr
         <div className="repo-browser-top"><button type="button" className="browser-back" onClick={onBack}><Icon name="arrowLeft" /> Semua repo</button><span className="browser-private"><Icon name="shield" /> Privat</span></div>
         <div className="repo-identity"><p className="repository-owner">{repository.owner} /</p><h1>{repository.name}</h1></div>
         <nav className="repo-navigation" aria-label="Navigasi repo">
-          <button type="button" aria-current={view === "code" ? "page" : undefined} onClick={() => setView("code")}><Icon name="terminal" /> Code</button>
-          <button type="button" aria-current={view === "pulls" ? "page" : undefined} onClick={() => setView("pulls")}><Icon name="branch" /> Pull requests</button>
+          <button type="button" aria-current={view === "code" ? "page" : undefined} onClick={() => { resetDeleteForm(); setView("code"); }}><Icon name="terminal" /> Code</button>
+          <button type="button" aria-current={view === "pulls" ? "page" : undefined} onClick={() => { resetDeleteForm(); setView("pulls"); }}><Icon name="branch" /> Pull requests</button>
           {canManage && <button type="button" aria-current={view === "settings" ? "page" : undefined} onClick={() => setView("settings")}><Icon name="shield" /> Settings</button>}
         </nav>
       </header>
@@ -196,11 +233,25 @@ export default function RepoBrowser({ repository, token, canManage, onBack }: Pr
         setSelectedFile(""); setBlob(null); setTreeRevision(current => current + 1);
       }} /> : view === "settings" && canManage ? <div className="repo-settings">
         <nav className="repo-settings-nav" aria-label="Pengaturan repo">
-          <button type="button" className="text-button" aria-current={settingsView === "collaborators" ? "page" : undefined} onClick={() => setSettingsView("collaborators")}>Collaborators</button>
-          <button type="button" className="text-button" aria-current={settingsView === "branches" ? "page" : undefined} onClick={() => setSettingsView("branches")}>Branches</button>
+          <button type="button" className="text-button" aria-current={settingsView === "collaborators" ? "page" : undefined} onClick={() => { resetDeleteForm(); setSettingsView("collaborators"); }}>Collaborators</button>
+          <button type="button" className="text-button" aria-current={settingsView === "branches" ? "page" : undefined} onClick={() => { resetDeleteForm(); setSettingsView("branches"); }}>Branches</button>
+          <button type="button" className="text-button danger-nav" aria-current={settingsView === "danger" ? "page" : undefined} onClick={() => { setDeleteError(""); setSettingsView("danger"); }}>Danger zone</button>
         </nav>
         <div className="repo-settings-content">
-          {settingsView === "collaborators" ? <RepoCollaborators owner={repository.owner} name={repository.name} token={token} /> : <RepoBranchSettings base={base} token={token} branches={branches} refsStatus={refsStatus} refreshBranches={refreshBranches} />}
+          {settingsView === "collaborators" ? <RepoCollaborators owner={repository.owner} name={repository.name} token={token} /> : settingsView === "branches" ? <RepoBranchSettings base={base} token={token} branches={branches} refsStatus={refsStatus} refreshBranches={refreshBranches} /> : <section className="token-composer danger-panel" aria-labelledby="delete-repo-title" aria-busy={deleting}>
+            <div className="repo-section-heading">
+              <h2 id="delete-repo-title">Hapus repositori</h2>
+            </div>
+            <p className="fine-print">Tindakan ini menghapus repositori <code>{fullName}</code> secara permanen di server beserta seluruh commit, branch (termasuk yang dilindungi), objek, pull request, persetujuan, kolaborator, dan aturan branch. Token CLI yang mengizinkan repo ini akan dicabut atau dipangkas. Data yang sudah dihapus tidak dapat dipulihkan.</p>
+            <form className="form repo-action-form" onSubmit={submitDeleteRepo}>
+              <label htmlFor="delete-repo-confirm">Ketik <code>{fullName}</code> untuk konfirmasi</label>
+              <input id="delete-repo-confirm" value={confirmRepo} onChange={event => setConfirmRepo(event.target.value)} autoComplete="off" spellCheck={false} required disabled={deleting} placeholder={fullName} />
+              <label htmlFor="delete-repo-password">Password akun</label>
+              <input id="delete-repo-password" type="password" value={deletePassword} onChange={event => setDeletePassword(event.target.value)} autoComplete="current-password" maxLength={256} required disabled={deleting} />
+              {deleteError && <p className="message error" role="alert">{deleteError}</p>}
+              <button type="submit" className="danger-button" disabled={deleting || confirmRepo !== fullName || !deletePassword}>{deleting ? "Menghapus…" : "Hapus repositori permanen"}</button>
+            </form>
+          </section>}
         </div>
       </div> : <>
       <div className="repo-code-tools">
