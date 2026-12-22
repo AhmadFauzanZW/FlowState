@@ -108,7 +108,9 @@ flow remote [show | add OWNER/REPO | set OWNER/REPO]
 flow status [-u|--untracked] [--tracked-only] [--json]
 flow tracked
 flow add [-f|--force] PATH [PATH ...]
-flow ignore [list | add PATTERN ... | remove PATTERN ... | check PATH]
+flow unstage PATH [PATH ...]
+flow discard PATH [PATH ...]
+flow ignore [list | add PATTERN ... | remove PATTERN ... | check PATH | templates | init [--detect] [--dry-run] [TEMPLATES...]]
 flow purge PATH
 flow commit -m "message"
 flow log
@@ -139,7 +141,17 @@ Place ignore patterns in `.flowignore` at the workspace root (UTF-8, max 1 MiB, 
 - `flow ignore add PATTERN [PATTERN ...]`: append deduplicated patterns atomically.
 - `flow ignore remove PATTERN [PATTERN ...]`: remove exact patterns atomically.
 - `flow ignore check PATH`: show whether a path is ignored and which rule matched.
+- `flow ignore templates`: list built-in stack templates (`env`, `os`, `ide`, `ai`, `node`, `nextjs`, `flutter`, `rust`, `python`, `go`, `java`, `dotnet`).
+- `flow ignore init [--detect] [--dry-run] [TEMPLATES...]`: append one or more stack templates (space- or comma-separated, auto-detected with `--detect`, or picked interactively when omitted). Note: `env` ignores `.env` and `.env.*`; use `flow add -f .env` or `flow ignore remove .env .env.*` if tracking `.env` intentionally.
+- `flow unstage PATH [PATH ...]` / `flow discard PATH [PATH ...]`: remove paths from staging without touching working files, or restore tracked paths to `HEAD` (untracked files are never deleted by `discard`).
 - `flow add` skips ignored untracked paths during directory walks (still entering ignored directories when a negation rule may re-include descendants, and preserving already-tracked files). Passing an ignored file directly is refused unless `-f` / `--force` is given.
+
+### Managing repositories (`rename` and `delete`)
+
+Both endpoints require the repository **owner's web session token** (PATs, collaborators, and missing/unauthenticated calls all return uniform `404 not_found`), enforce `Cache-Control: no-store` and a 4 KiB body cap, and require zero database migrations:
+
+- **`POST /api/v1/repos/{owner}/{name}/rename`** (web `Settings -> General` or CLI `flow rename NEW_NAME`): body `{"name":"new-name"}`. Atomically swaps all repository rows across `repositories`, `objects`, `refs`, `branch_rules`, `pull_requests`, `pr_approvals`, `repo_collaborators`, and `branch_rule_events`, updates `personal_tokens.repositories` allowlists (serialized with `create_token`'s `FOR SHARE OF r`), returns `409 Conflict` if the target name exists, and logs `repo_renamed`. Local clones should run `flow remote set OWNER/NEW_NAME` (or `flow connect`).
+- **`POST /api/v1/repos/{owner}/{name}/delete`** (web `Settings -> Danger zone`): body `{"confirm_repo":"owner/name","password":"..."}`. Verifies exact `owner/name` and Argon2 account password before acquiring `sync_jobs` or row locks, re-checks the owner session inside `lock_repo`, deletes all repository data (including protected branches), prunes/revokes `personal_tokens` allowlists referencing the repo, and logs `repo_deleted` without secrets or contents.
 
 ### Purging sensitive files from history (`flow purge`)
 
@@ -159,7 +171,7 @@ Workspace: `.forge/state.json`, `.forge/objects/<64-hex-id>` JSON `ObjectRecord`
 
 - Browser session and PAT both use Bearer. Session: `flowstate_session_v1_` + 64 lowercase hex, SHA-256 stored, 12-hour expiry. Browser keeps it in React memory, not cookies/localStorage. Cookie/CSRF/Origin enforcement is not implemented; session redesign remains OPEN.
 - PAT: `flowstate_pat_v1_` + 64 lowercase hex, separate public metadata `token_id` of 32 hex, SHA-256 stored, expiry 1–90 days, exact `owner/name` allowlist, `repo:read` / `repo:write` (write implies read). Only sessions manage PATs or create repos. PAT access is the intersection of its scope, allowlist, and the account’s current repository permission. Re-granting repository access can restore previously issued PAT access; revoke the PAT itself to permanently disable it. Denied and missing private repository resources both return 404.
-- Registered API covers setup/status, setup, session, me, open registration, account invitations, tokens, repo list/create, private repo collaborators, refs, browse/blob, PR list/create/show/merge, sync fetch/push, and owner password-verified history purge (`POST /api/v1/repos/{owner}/{name}/purge`). Browser uses query **`ref`**, not `branch`, and returns text preview or metadata with `binary`/`too_large` reason. There are no HTTP history/archive/sync-info or repo detail/update/delete routes. PR/merge code is present, **not an approved complete workflow**.
+- Registered API covers setup/status, setup, session, me, open registration, account invitations, tokens, repo list/create, owner session-only repo rename (`POST /api/v1/repos/{owner}/{name}/rename`) and delete (`POST /api/v1/repos/{owner}/{name}/delete`), private repo collaborators, refs, browse/blob, PR list/create/show/merge, sync fetch/push, and owner password-verified history purge (`POST /api/v1/repos/{owner}/{name}/purge`). Browser uses query **`ref`**, not `branch`, and returns text preview or metadata with `binary`/`too_large` reason. There are no HTTP history/archive/sync-info routes. PR/merge code is present, **not an approved complete workflow**.
 - HTTP body cap remains 16 MiB, CLI response cap 17 MiB, blob cap 10 MiB, preview cap 1 MiB, tree cap 10,000 files, and existing distinct count/graph caps 1,000. Push/fetch and CLI transfer budgets are **15 MiB inclusive, summed `ObjectRecord.data` base64 string byte lengths**: push charges every supplied record, including records already stored; fetch charges emitted records. JSON overhead is outside this sum but still subject to transport caps. A maximum 10 MiB blob with small tree/commit metadata fits; not every maximum metadata/history combination is guaranteed to fit.
 - Expanded snapshot budget is **100 MiB inclusive, summed decoded blob content lengths for every path occurrence in one tree**, not unique blob bytes or history totals. Arithmetic is checked. Server push checks reachable trees before saving objects/ref; fetch checks emitted trees, including blob references pruned by `have`, without auditing pruned commit history. Additional validation lookups share a 1,000 unique-ID sync budget; original traversal guards remain. Merge validates its result before object/ref/PR writes (including fast-forward/no-op/unborn targets); its snapshot validation separately caps unique blob lookups at 1,000.
 - CLI validates fetched records/graph against incoming + existing cache before any downloaded object or remote-head update, validates commit targets before tree/commit/state writes, and preflights checkout before worktree writes. Download graph validation is bounded at 1,000 visited `(id,kind)` pairs and 1,000 unique lookup IDs, including existing history. Clone may leave initial directory/metadata scaffolding on rejection. Checkout retains path/ID metadata and decodes/writes one changed blob at a time after full resource/path/dirty checks; sync JSON remains buffered, not unbounded streaming. Legacy overlimit snapshots may be refused, never automatically deleted.

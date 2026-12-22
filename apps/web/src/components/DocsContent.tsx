@@ -16,14 +16,19 @@ const sections = [
 
 const commands: [string, string][] = [
   ["flow init [PATH]", "Membuat workspace lokal baru (membuat folder bila belum ada)."],
+  ["flow connect [--repo OWNER/NAME]", "Wizard interaktif untuk menginisialisasi (bila perlu), menghubungkan URL server & repo ke .forge/state.json, memverifikasi FORGE_TOKEN bila sudah diatur, dan memperingatkan commit lokal sebelum remote."],
+  ["flow rename NAMA_BARU", "Mengubah nama repo di server (memerlukan session token pemilik, bukan PAT) dan memperbarui remote lokal."],
   ["flow clone OWNER/REPO FOLDER", "Mengambil branch main dari server ke folder baru atau folder yang sudah ada (menolak menimpa file yang berbeda)."],
   ["flow remote [show | add | set] OWNER/REPO", "Melihat atau menghubungkan workspace lokal ke repo server. Hubungkan sebelum commit agar identitas penulis berasal dari server."],
-  ["flow status", "Menampilkan branch aktif serta file staged, diubah dan dihapus. File baru yang belum di-add tidak ditampilkan."],
+  ["flow status [-u|--untracked] [--tracked-only] [--json]", "Menampilkan branch aktif serta file staged, diubah dan dihapus saja secara default agar cepat saat dipakai berdampingan dengan Git. Gunakan -u untuk menampilkan file untracked."],
+  ["flow tracked (alias: flow ls-files)", "Menampilkan daftar seluruh file yang sedang dilacak FlowState (HEAD ditambah perubahan staged)."],
   ["flow add [-f|--force] PATH [PATH ...]", "Menandai file atau folder secara rekursif untuk commit berikutnya. Otomatis melewati .forge, .git dan pola .flowignore; -f memaksa stage file yang diabaikan."],
-  ["flow ignore [list | add | remove | check]", "Mengelola pola file/folder yang diabaikan di file .flowignore pada root workspace."],
+  ["flow unstage PATH [PATH ...]", "Mengeluarkan file atau folder dari staging tanpa mengubah isi file kerja."],
+  ["flow discard PATH [PATH ...]", "Mengembalikan file yang dilacak ke kondisi HEAD dan membersihkannya dari staging (file untracked tidak pernah dihapus)."],
+  ["flow ignore [list | add | remove | check | templates | init]", "Mengelola pola .flowignore, melihat daftar template stack (env, os, ide, ai, node, nextjs, flutter, rust, python, go, java, dotnet), atau mengisi otomatis lewat init --detect."],
   ["flow purge PATH", "Khusus pemilik repo: menghapus file/folder sensitif dari seluruh riwayat server & lokal dengan konfirmasi dan password akun, lalu menambahkannya ke .flowignore."],
   ["flow commit -m \"pesan\"", "Membuat commit dari perubahan staged. Pada repo terhubung remote, commit menghubungi server untuk identitas penulis."],
-  ["flow log", "Menampilkan riwayat commit mengikuti parent pertama."],
+  ["flow log [--json]", "Menampilkan riwayat commit mengikuti parent pertama."],
   ["flow branch", "Menampilkan daftar branch lokal; tanda * menunjukkan branch aktif."],
   ["flow branch NAMA", "Membuat branch lokal baru dari commit saat ini tanpa berpindah."],
   ["flow switch NAMA", "Berpindah ke branch lokal yang sudah ada."],
@@ -64,8 +69,10 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
             <p className="docs-label">Bash</p>
             <Command label="Contoh Bash">{"export FORGE_SERVER=\"https://alamat-flowstate-anda\"\nread -rsp \"Token FlowState: \" FORGE_TOKEN && export FORGE_TOKEN"}</Command>
           </li>
-          <li><strong>Clone, ubah dan kirim.</strong>
+          <li><strong>Clone, atau hubungkan folder yang sudah ada.</strong>
             <Command label="Contoh clone, commit dan push">{"flow clone OWNER/REPO REPO\ncd REPO\nflow add README.md\nflow commit -m \"Tambah README\"\nflow push"}</Command>
+            <p className="docs-label">Jika folder sudah ada (misalnya untuk melacak dokumen di samping Git):</p>
+            <Command label="Contoh menghubungkan folder yang sudah ada">{"flow connect --repo OWNER/REPO\nflow add AGENTS.md CHANGELOG.md docs/\nflow commit -m \"Inisialisasi dokumentasi\"\nflow push"}</Command>
           </li>
         </ol>
         <p className="docs-note">Di luar komputer lokal, server harus memakai HTTPS. CLI menolak HTTP selain alamat loopback.</p>
@@ -110,8 +117,8 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
       <section id="docs-ignore" aria-labelledby="docs-ignore-title">
         <h2 id="docs-ignore-title">Flowignore dan hapus riwayat sensitif</h2>
         <p>Buat dan kelola daftar file atau folder yang tidak boleh ikut di-stage di file <code>.flowignore</code> (root workspace, UTF-8, maks 1 MiB). Sintaks yang didukung: komentar <code>#</code>, wildcard <code>*</code> / <code>?</code> / <code>**</code>, awalan <code>/</code> (dari root), akhiran <code>/</code> (khusus folder), dan negasi <code>!pola</code> (aturan terakhir menang).</p>
-        <Command label="Contoh perintah flow ignore">{"flow ignore add \"node_modules/\" \"*.log\" \"*.zip\"\nflow ignore list\nflow ignore check debug.log\nflow ignore remove \"*.log\""}</Command>
-        <p><code>flow add .</code> dan <code>flow add folder/</code> otomatis melewati path yang cocok dengan <code>.flowignore</code> (selain selalu melewati <code>.forge</code> dan <code>.git</code>). Menambahkan file yang diabaikan secara langsung akan ditolak kecuali memakai <code>--force</code>.</p>
+        <Command label="Contoh perintah flow ignore">{"flow ignore templates\nflow ignore init --detect --dry-run\nflow ignore init --detect\nflow ignore add \"node_modules/\" \"*.log\" \"*.zip\"\nflow ignore list\nflow ignore check debug.log\nflow ignore remove \"*.log\""}</Command>
+        <p><code>flow add .</code> dan <code>flow add folder/</code> otomatis melewati path yang cocok dengan <code>.flowignore</code> (selain selalu melewati <code>.forge</code> dan <code>.git</code>). Menambahkan file yang diabaikan secara langsung akan ditolak kecuali memakai <code>--force</code>. Bila memakai <code>flow ignore init --detect</code>, template <code>env</code> ikut mengabaikan <code>.env</code> dan <code>.env.*</code>; gunakan <code>flow add -f .env</code> atau <code>flow ignore remove .env .env.*</code> bila Anda sengaja ingin melacak file tersebut.</p>
         <div className="docs-callout" role="note"><strong>Jika file sensitif telanjur ter-push:</strong> memasukkan file ke <code>.flowignore</code> atau menghapusnya di commit baru <em>tidak</em> menghapus isinya dari riwayat lama. Segera <strong>rotate/revoke</strong> kredensial yang bocor, lalu jalankan <code>flow purge PATH</code> sebagai pemilik repo (memerlukan server terbaru yang sudah mendukung purge). CLI akan meminta konfirmasi nama repo, path, dan password akun secara tersembunyi, menghapus objek lama dari server dan lokal, membatalkan approval PR pada commit yang berubah, serta menambahkan path tersebut ke <code>.flowignore</code>. Kolaborator wajib melakukan clone ulang.</div>
       </section>
 
@@ -133,6 +140,8 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
           <li>Pilih repo, lalu branch, untuk menjelajah folder dan membaca file teks dengan pewarnaan sintaks.</li>
           <li><em>Salin isi</em> dan <em>Unduh teks</em> tersedia untuk file teks yang dapat dipratinjau.</li>
           <li><em>Clone repo</em> menyalin perintah <code>flow clone</code> untuk repo yang sedang dibuka.</li>
+          <li>Khusus pemilik repo: buka <em>Settings → General</em> untuk mengubah nama repositori (token CLI aktif ikut diperbarui; di clone lokal jalankan <code>flow remote set OWNER/NAMA_BARU</code>).</li>
+          <li>Khusus pemilik repo: buka <em>Settings → Danger zone</em> untuk menghapus repositori secara permanen dengan konfirmasi exact <code>OWNER/REPO</code> dan password akun. Token CLI yang hanya menunjuk repo tersebut dicabut otomatis.</li>
           <li>Unduh ZIP repo serta unduh file biner atau file besar belum tersedia.</li>
         </ul>
       </section>
@@ -162,8 +171,10 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
       <section id="docs-masalah" aria-labelledby="docs-masalah-title">
         <h2 id="docs-masalah-title">Pemecahan masalah</h2>
         <dl className="docs-faq">
+          <dt><code>cannot push commits authored locally before linking a remote</code></dt>
+          <dd>Commit dibuat sebelum workspace terhubung ke server, sehingga tercatat sebagai penulis <code>local</code>. Untuk commit awal yang belum pernah di-push, hapus folder <code>.forge</code> (file kerja Anda tidak tersentuh), jalankan <code>flow connect --repo OWNER/REPO</code>, lalu <code>flow add</code>, <code>flow commit</code>, dan <code>flow push</code> ulang.</dd>
           <dt><code>server does not match clone origin</code></dt>
-          <dd>Workspace dibuat lewat <code>flow init</code> tanpa remote, atau alamat <code>FORGE_SERVER</code> berbeda. Hubungkan dengan <code>flow remote add OWNER/REPO</code> (atau <code>flow remote set OWNER/REPO</code>) sebelum commit dan push.</dd>
+          <dd>Workspace dibuat lewat <code>flow init</code> tanpa remote, atau alamat <code>FORGE_SERVER</code> berbeda. Hubungkan dengan <code>flow connect --repo OWNER/REPO</code> atau <code>flow remote set OWNER/REPO</code> sebelum commit dan push.</dd>
           <dt><code>path is ignored by .flowignore</code></dt>
           <dd>Path tersebut cocok dengan aturan di <code>.flowignore</code>. Cek dengan <code>flow ignore check PATH</code>, hapus aturannya dengan <code>flow ignore remove</code>, atau gunakan <code>flow add --force PATH</code> bila memang disengaja.</dd>
           <dt><code>set FORGE_TOKEN for the selected server</code></dt>
