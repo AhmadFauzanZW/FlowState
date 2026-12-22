@@ -252,6 +252,259 @@ pub(super) fn add_patterns(root: &Path, patterns: &[String]) -> Result<(Vec<Stri
     Ok((added, skipped))
 }
 
+pub(super) struct IgnoreTemplate {
+    pub(super) name: &'static str,
+    pub(super) description: &'static str,
+    pub(super) patterns: &'static [&'static str],
+}
+
+pub(super) const TEMPLATES: &[IgnoreTemplate] = &[
+    IgnoreTemplate {
+        name: "env",
+        description: "Environment files and private keys",
+        patterns: &[".env", ".env.*", "!.env.example", "!.env.template", "*.pem", "*.key"],
+    },
+    IgnoreTemplate {
+        name: "os",
+        description: "macOS, Windows, and temp swap files",
+        patterns: &[".DS_Store", "Thumbs.db", "desktop.ini", "*.swp", "*.tmp"],
+    },
+    IgnoreTemplate {
+        name: "ide",
+        description: "VS Code and JetBrains metadata",
+        patterns: &[".vscode/", ".idea/", "*.iml", ".project", ".classpath"],
+    },
+    IgnoreTemplate {
+        name: "ai",
+        description: "Local AI agent caches and code indexes",
+        patterns: &[".opencode/", ".claude/", ".commandcode/", ".omp/", ".codegraph/", ".cursor/"],
+    },
+    IgnoreTemplate {
+        name: "node",
+        description: "Node.js / npm / pnpm / Bun dependencies and builds",
+        patterns: &["node_modules/", "dist/", "build/", "coverage/", ".cache/", "*.tsbuildinfo", "npm-debug.log*", "yarn-error.log*"],
+    },
+    IgnoreTemplate {
+        name: "nextjs",
+        description: "Next.js / Turborepo build outputs",
+        patterns: &[".next/", "out/", ".vercel/", ".turbo/"],
+    },
+    IgnoreTemplate {
+        name: "flutter",
+        description: "Flutter / Dart caches, builds, and ephemeral plugin links",
+        patterns: &[".dart_tool/", "build/", ".flutter-plugins", ".flutter-plugins-dependencies", "ephemeral/", "Generated.xcconfig", "flutter_export_environment.sh"],
+    },
+    IgnoreTemplate {
+        name: "rust",
+        description: "Cargo target artifacts and Windows PDBs",
+        patterns: &["target/", "*.rs.bk", "*.pdb"],
+    },
+    IgnoreTemplate {
+        name: "python",
+        description: "Python bytecode, virtualenvs, and tool caches",
+        patterns: &["__pycache__/", "*.pyc", "*.pyo", "*.pyd", ".venv/", "venv/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", "dist/", "*.egg-info/"],
+    },
+    IgnoreTemplate {
+        name: "go",
+        description: "Go build outputs and coverage files",
+        patterns: &["bin/", "coverage.out", "*.test", "*.out"],
+    },
+    IgnoreTemplate {
+        name: "java",
+        description: "Maven / Gradle outputs and JVM crash logs",
+        patterns: &["target/", "build/", ".gradle/", "*.class", "*.jar", "hs_err_pid*"],
+    },
+    IgnoreTemplate {
+        name: "dotnet",
+        description: ".NET / Visual Studio build outputs",
+        patterns: &["bin/", "obj/", "*.user", "*.suo", ".vs/"],
+    },
+];
+
+pub(super) fn find_template(name: &str) -> Option<&'static IgnoreTemplate> {
+    let key = name.trim().to_ascii_lowercase();
+    TEMPLATES.iter().find(|t| t.name == key)
+}
+
+fn dir_has_entry(dir: &Path, predicate: impl Fn(&str) -> bool) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if let Ok(name) = entry.file_name().into_string() {
+            if predicate(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect applicable templates at the workspace root and one directory level deep.
+pub(super) fn detect_templates(root: &Path) -> Vec<&'static str> {
+    let mut dirs = vec![root.to_path_buf()];
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(".forge")
+                || name.eq_ignore_ascii_case(".git")
+                || name.eq_ignore_ascii_case("node_modules")
+                || name.eq_ignore_ascii_case("target")
+            {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                if !is_reparse_or_symlink(&meta) && meta.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+    }
+
+    let mut found: Vec<&'static str> = vec!["env", "os", "ide"];
+    let mut push_unique = |name: &'static str| {
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    };
+
+    for dir in &dirs {
+        if dir_has_entry(dir, |n| {
+            matches!(n, ".opencode" | ".claude" | ".commandcode" | ".omp" | ".codegraph" | ".cursor")
+        }) {
+            push_unique("ai");
+        }
+        if dir_has_entry(dir, |n| n == "package.json") {
+            push_unique("node");
+        }
+        if dir_has_entry(dir, |n| n.starts_with("next.config.")) {
+            push_unique("nextjs");
+        }
+        if dir_has_entry(dir, |n| n == "pubspec.yaml") {
+            push_unique("flutter");
+        }
+        if dir_has_entry(dir, |n| n == "Cargo.toml") {
+            push_unique("rust");
+        }
+        if dir_has_entry(dir, |n| matches!(n, "pyproject.toml" | "requirements.txt" | "setup.py")) {
+            push_unique("python");
+        }
+        if dir_has_entry(dir, |n| n == "go.mod") {
+            push_unique("go");
+        }
+        if dir_has_entry(dir, |n| matches!(n, "pom.xml" | "build.gradle" | "build.gradle.kts")) {
+            push_unique("java");
+        }
+        if dir_has_entry(dir, |n| n.ends_with(".csproj") || n.ends_with(".sln")) {
+            push_unique("dotnet");
+        }
+    }
+
+    found
+}
+
+pub(super) fn resolve_template_names(raw_args: &[String]) -> Result<Vec<&'static IgnoreTemplate>> {
+    let mut out: Vec<&'static IgnoreTemplate> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_args {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tpl = find_template(trimmed).with_context(|| {
+                let valid: Vec<_> = TEMPLATES.iter().map(|t| t.name).collect();
+                format!(
+                    "unknown ignore template `{trimmed}` (available: {})",
+                    valid.join(", ")
+                )
+            })?;
+            if seen.insert(tpl.name) {
+                out.push(tpl);
+            }
+        }
+    }
+    ensure!(!out.is_empty(), "select at least one template");
+    Ok(out)
+}
+
+pub(super) fn prompt_templates(root: &Path) -> Result<Vec<&'static IgnoreTemplate>> {
+    use std::io::BufRead;
+    let detected = detect_templates(root);
+    println!("Available .flowignore templates:");
+    for (idx, tpl) in TEMPLATES.iter().enumerate() {
+        let mark = if detected.contains(&tpl.name) { " [detected]" } else { "" };
+        println!("  {:>2}) {:<8} - {}{}", idx + 1, tpl.name, tpl.description, mark);
+    }
+    print!("Select templates (e.g. 1,5,7 | names | d=auto-detect | a=all): ");
+    std::io::stdout().flush()?;
+    let mut input = String::new();
+    std::io::stdin().lock().read_line(&mut input)?;
+    let trimmed = input.trim();
+    ensure!(!trimmed.is_empty(), "no templates selected");
+    if trimmed.eq_ignore_ascii_case("a") || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(TEMPLATES.iter().collect());
+    }
+    if trimmed.eq_ignore_ascii_case("d") || trimmed.eq_ignore_ascii_case("detect") {
+        let names: Vec<String> = detected.into_iter().map(str::to_owned).collect();
+        return resolve_template_names(&names);
+    }
+    let mut picked: Vec<&'static IgnoreTemplate> = Vec::new();
+    let mut seen = HashSet::new();
+    for token in trimmed.split([',', ' ']).filter(|s| !s.is_empty()) {
+        let tpl = if let Ok(num) = token.parse::<usize>() {
+            TEMPLATES
+                .get(num.wrapping_sub(1))
+                .with_context(|| format!("template number out of range: {num}"))?
+        } else {
+            find_template(token).with_context(|| format!("unknown template: {token}"))?
+        };
+        if seen.insert(tpl.name) {
+            picked.push(tpl);
+        }
+    }
+    ensure!(!picked.is_empty(), "no templates selected");
+    Ok(picked)
+}
+
+pub(super) fn apply_templates(
+    root: &Path,
+    templates: &[&'static IgnoreTemplate],
+    dry_run: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut lines = read_lines(root)?;
+    let mut existing: HashSet<String> = lines.iter().map(|l| l.trim().to_owned()).collect();
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+
+    for tpl in templates {
+        let mut tpl_added = Vec::new();
+        for raw in tpl.patterns {
+            let pattern = sanitize_pattern(raw)?;
+            if existing.insert(pattern.clone()) {
+                tpl_added.push(pattern.clone());
+                added.push(pattern);
+            } else {
+                skipped.push(pattern);
+            }
+        }
+        if !tpl_added.is_empty() {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("# --- {} ---", tpl.name));
+            lines.extend(tpl_added);
+        }
+    }
+
+    if !dry_run && !added.is_empty() {
+        write_lines(root, &lines)?;
+    }
+    Ok((added, skipped))
+}
+
 pub(super) fn remove_patterns(root: &Path, patterns: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     let lines = read_lines(root)?;
     let targets: Vec<String> = patterns

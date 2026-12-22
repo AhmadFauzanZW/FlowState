@@ -100,6 +100,19 @@ enum IgnoreCommand {
     Add { #[arg(required = true)] patterns: Vec<String> },
     Remove { #[arg(required = true)] patterns: Vec<String> },
     Check { path: String },
+    /// List built-in .flowignore tech-stack templates.
+    Templates,
+    /// Initialize or append .flowignore from one or more stack templates.
+    Init {
+        /// Auto-detect stack templates from files in the workspace.
+        #[arg(long)]
+        detect: bool,
+        /// Preview patterns without modifying .flowignore.
+        #[arg(long)]
+        dry_run: bool,
+        /// Template names (space- or comma-separated); omit for interactive picker.
+        templates: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -944,6 +957,44 @@ fn run(args: Args) -> Result<()> {
                             match flowignore.matched_rule(&rel, is_dir) {
                                 Some((true, rule)) => println!("ignored {rel} (rule: {rule})"),
                                 _ => println!("not ignored {rel}"),
+                            }
+                        }
+                        Some(IgnoreCommand::Templates) => {
+                            for tpl in ignore::TEMPLATES {
+                                println!("{:<8} - {}", tpl.name, tpl.description);
+                            }
+                        }
+                        Some(IgnoreCommand::Init { detect, dry_run, templates }) => {
+                            let selected = if detect {
+                                let names: Vec<String> = ignore::detect_templates(&w.root)
+                                    .into_iter()
+                                    .map(str::to_owned)
+                                    .collect();
+                                println!("Detected templates: {}", names.join(", "));
+                                ignore::resolve_template_names(&names)?
+                            } else if !templates.is_empty() {
+                                ignore::resolve_template_names(&templates)?
+                            } else {
+                                ignore::prompt_templates(&w.root)?
+                            };
+                            let (added, skipped) = ignore::apply_templates(&w.root, &selected, dry_run)?;
+                            if dry_run {
+                                if added.is_empty() {
+                                    println!("dry-run: no new patterns would be added");
+                                } else {
+                                    println!("dry-run: would add {} pattern(s):", added.len());
+                                    for pattern in added {
+                                        println!("  {pattern}");
+                                    }
+                                }
+                            } else {
+                                let names: Vec<_> = selected.iter().map(|t| t.name).collect();
+                                println!(
+                                    "Updated .flowignore from [{}] ({} added, {} already present)",
+                                    names.join(", "),
+                                    added.len(),
+                                    skipped.len()
+                                );
                             }
                         }
                     }
