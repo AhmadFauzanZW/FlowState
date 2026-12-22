@@ -20,6 +20,7 @@ use subtle::ConstantTimeEq;
 
 mod account_invites;
 mod branch_protection;
+mod purge;
 mod repo_collaborators;
 #[cfg(test)]
 mod invite_tests;
@@ -457,10 +458,15 @@ fn app_router(app: App) -> Router {
         .route("/api/v1/repos/{owner}/{name}/prs/{number}/review-file",get(branch_protection::review_file))
         .layer(DefaultBodyLimit::max(8192))
         .layer(axum::middleware::map_response(setup_no_store));
+    let purge_route = Router::new()
+        .route("/api/v1/repos/{owner}/{name}/purge",post(purge::purge_path))
+        .layer(DefaultBodyLimit::max(8192))
+        .layer(axum::middleware::map_response(setup_no_store));
     Router::new()
         .merge(invites)
         .merge(collaborators)
         .merge(protection)
+        .merge(purge_route)
         .route("/api/v1/setup/status",get(setup_status))
         .route("/api/v1/setup",post(setup).layer(axum::middleware::map_response(setup_no_store)))
         .route("/api/v1/tokens",get(list_tokens).post(create_token))

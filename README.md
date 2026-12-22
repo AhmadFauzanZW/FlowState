@@ -6,9 +6,12 @@ Self-hosted code forge: Rust/Axum API, SQLx/PostgreSQL, Next.js 15/React 19 web 
 
 | Path | Responsibility |
 |---|---|
-| `crates/core/src/lib.rs` | Canonical objects, hashes, path validation, snapshot merge (`forge-core`) |
-| `crates/cli/src/main.rs` | `flow` binary (`flowstate-cli`), local workspace and sync |
+| `crates/core/src/lib.rs` | Canonical objects, hashes, path validation, snapshot merge, history purge rewrite (`forge-core`) |
+| `crates/cli/src/main.rs` | `flow` binary (`flowstate-cli`), local workspace, directory staging, remote linking and sync |
+| `crates/cli/src/ignore.rs` | `.flowignore` parser, linear/DP glob matcher, and `flow ignore` helpers |
+| `crates/cli/src/purge.rs` | `flow purge` interactive confirmation, hidden password prompt, and local object GC |
 | `crates/server/src/main.rs` | `forge-server`, Axum routes/auth/transactions |
+| `crates/server/src/purge.rs` | `POST /api/v1/repos/{owner}/{name}/purge` owner password-verified history purge |
 | `crates/server/migrations/` | PostgreSQL migrations, applied at server startup |
 | `apps/web/src/app/page.tsx` | Setup/login, private repositories and CLI PAT management |
 | `apps/web/src/components/RepoBrowser.tsx` | Branch/folder browser and text preview |
@@ -96,11 +99,14 @@ After build use `target/debug/flow` (`target\debug\flow.exe` on Windows), or an 
 Command grammar (examples, not executed):
 
 ```text
-flow init
+flow init [PATH]
 flow repo-create NAME
 flow clone OWNER/REPO DIRECTORY
+flow remote [show | add OWNER/REPO | set OWNER/REPO]
 flow status
-flow add PATH [PATH ...]
+flow add [-f|--force] PATH [PATH ...]
+flow ignore [list | add PATTERN ... | remove PATTERN ... | check PATH]
+flow purge PATH
 flow commit -m "message"
 flow log
 flow branch [NAME]
@@ -114,7 +120,31 @@ flow pr show NUMBER
 flow pr merge NUMBER
 ```
 
-Create a branch with `branch NAME`, then `switch NAME`; there is no `switch -c`. `add` accumulates per-path staging (including tracked-file deletions). Remote-linked commit calls `/me` and is not offline. Log follows first parents. Pull fetches and checks ancestry before checkout; only push uses server ref compare-and-swap.
+Create a branch with `branch NAME`, then `switch NAME`; there is no `switch -c`. `init [PATH]` creates the directory if missing and refuses to re-initialize an existing workspace. `clone` accepts an existing directory without overwriting conflicting local files. To attach an already-initialized workspace to an existing remote repo created in the web UI, run `flow remote add OWNER/REPO` **before** committing so commits stamp your server identity from `/api/v1/me` (commits authored locally before linking a remote carry `local` identity and are rejected by push). `flow remote set OWNER/REPO` replaces the remote/origin and clears cached `remote_heads` when either changes.
+
+`add` accepts files, directories (`docs`, `docs/`, `.\docs\`), and `.`, walking recursively while skipping `.forge`/`.git` and rejecting symlinks, reparse points, and absolute paths (`/docs/`). It accumulates per-path staging (including tracked-file deletions).
+
+### `.flowignore` and `flow ignore`
+
+Place ignore patterns in `.flowignore` at the workspace root (UTF-8, max 1 MiB, symlink/reparse refused, safe to commit). Supported rules: blank lines and `#` comments, `*` / `?` / `**` globs, leading `/` (root-anchored), trailing `/` (directory-only), and `!pattern` negation (last match wins). `.forge` and `.git` are always skipped during directory walks.
+
+- `flow ignore` / `flow ignore list`: list active rules.
+- `flow ignore add PATTERN [PATTERN ...]`: append deduplicated patterns atomically.
+- `flow ignore remove PATTERN [PATTERN ...]`: remove exact patterns atomically.
+- `flow ignore check PATH`: show whether a path is ignored and which rule matched.
+- `flow add` skips ignored untracked paths during directory walks (still entering ignored directories when a negation rule may re-include descendants, and preserving already-tracked files). Passing an ignored file directly is refused unless `-f` / `--force` is given.
+
+### Purging sensitive files from history (`flow purge`)
+
+Removing a file with `flow ignore` or a normal commit does **not** erase it from immutable commit/object history. To purge a leaked file or directory across all branches:
+
+1. Rotate/revoke the exposed credential immediately (history purge cannot undo exposure).
+2. Run `flow purge PATH` (requires the updated `forge-server` deployed, owner credentials with `repo:write` PAT allowlist or owner session, and interactive confirmation).
+3. The CLI prompts for exact `OWNER/NAME`, exact `PATH`, and your account password via hidden terminal input (never saved or logged).
+4. `POST /api/v1/repos/{owner}/{name}/purge` (`Cache-Control: no-store`, 8 KiB body cap, zero DB migrations, `MAX_PURGE_OBJECTS = 50,000`) verifies the owner grant and Argon2 password, rewrites all refs in one `lock_repo` transaction (including protected branches), deletes all unreachable `objects` rows, remaps `pull_requests.merged_head` (or clears to `NULL` if unmapped), deletes invalidated `pr_approvals`, and logs a structured `repo_path_purged` audit event without file contents, secrets, or passwords.
+5. After server success, the CLI rewrites local branch objects (or fetches missing rewritten tips), garbage-collects unreachable `.forge/objects/*`, cleans matching staged entries, and adds `PATH` to `.flowignore`. Collaborators must re-clone to discard their old local object caches.
+
+Remote-linked commit calls `/me` and is not offline. Log follows first parents. Pull fetches and checks ancestry before checkout; only push uses server ref compare-and-swap.
 
 Workspace: `.forge/state.json`, `.forge/objects/<64-hex-id>` JSON `ObjectRecord`s, `.forge/workspace.lock`, plus `.forge/checkout.json` **only while checkout is pending** (approved additive `checkout-v1` protocol). The state schema, canonical object bytes and hash domain are unchanged. Do not make unrelated format/layout changes. Current commits support 0/1/2 parents in `forge-v1`; 2-parent commits need supporting readers. 0/1 bytes stay unchanged, but older binaries are untested; there is no negotiation endpoint or general compatibility guarantee.
 
@@ -122,7 +152,7 @@ Workspace: `.forge/state.json`, `.forge/objects/<64-hex-id>` JSON `ObjectRecord`
 
 - Browser session and PAT both use Bearer. Session: `flowstate_session_v1_` + 64 lowercase hex, SHA-256 stored, 12-hour expiry. Browser keeps it in React memory, not cookies/localStorage. Cookie/CSRF/Origin enforcement is not implemented; session redesign remains OPEN.
 - PAT: `flowstate_pat_v1_` + 64 lowercase hex, separate public metadata `token_id` of 32 hex, SHA-256 stored, expiry 1–90 days, exact `owner/name` allowlist, `repo:read` / `repo:write` (write implies read). Only sessions manage PATs or create repos. PAT access is the intersection of its scope, allowlist, and the account’s current repository permission. Re-granting repository access can restore previously issued PAT access; revoke the PAT itself to permanently disable it. Denied and missing private repository resources both return 404.
-- Registered API covers setup/status, setup, session, me, open registration, account invitations, tokens, repo list/create, private repo collaborators, refs, browse/blob, PR list/create/show/merge, sync fetch/push. Browser uses query **`ref`**, not `branch`, and returns text preview or metadata with `binary`/`too_large` reason. There are no HTTP history/archive/sync-info or repo detail/update/delete routes. PR/merge code is present, **not an approved complete workflow**.
+- Registered API covers setup/status, setup, session, me, open registration, account invitations, tokens, repo list/create, private repo collaborators, refs, browse/blob, PR list/create/show/merge, sync fetch/push, and owner password-verified history purge (`POST /api/v1/repos/{owner}/{name}/purge`). Browser uses query **`ref`**, not `branch`, and returns text preview or metadata with `binary`/`too_large` reason. There are no HTTP history/archive/sync-info or repo detail/update/delete routes. PR/merge code is present, **not an approved complete workflow**.
 - HTTP body cap remains 16 MiB, CLI response cap 17 MiB, blob cap 10 MiB, preview cap 1 MiB, tree cap 10,000 files, and existing distinct count/graph caps 1,000. Push/fetch and CLI transfer budgets are **15 MiB inclusive, summed `ObjectRecord.data` base64 string byte lengths**: push charges every supplied record, including records already stored; fetch charges emitted records. JSON overhead is outside this sum but still subject to transport caps. A maximum 10 MiB blob with small tree/commit metadata fits; not every maximum metadata/history combination is guaranteed to fit.
 - Expanded snapshot budget is **100 MiB inclusive, summed decoded blob content lengths for every path occurrence in one tree**, not unique blob bytes or history totals. Arithmetic is checked. Server push checks reachable trees before saving objects/ref; fetch checks emitted trees, including blob references pruned by `have`, without auditing pruned commit history. Additional validation lookups share a 1,000 unique-ID sync budget; original traversal guards remain. Merge validates its result before object/ref/PR writes (including fast-forward/no-op/unborn targets); its snapshot validation separately caps unique blob lookups at 1,000.
 - CLI validates fetched records/graph against incoming + existing cache before any downloaded object or remote-head update, validates commit targets before tree/commit/state writes, and preflights checkout before worktree writes. Download graph validation is bounded at 1,000 visited `(id,kind)` pairs and 1,000 unique lookup IDs, including existing history. Clone may leave initial directory/metadata scaffolding on rejection. Checkout retains path/ID metadata and decodes/writes one changed blob at a time after full resource/path/dirty checks; sync JSON remains buffered, not unbounded streaming. Legacy overlimit snapshots may be refused, never automatically deleted.
