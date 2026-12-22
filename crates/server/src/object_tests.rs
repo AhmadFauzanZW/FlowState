@@ -209,6 +209,8 @@ async fn consumers_reject_substituted_graph_objects_without_leak_or_mutation() {
         db: db.clone(),
         password_jobs: Arc::new(Semaphore::new(4)),
         sync_jobs: Arc::new(Semaphore::new(4)),
+        release_downloads: Arc::new(Semaphore::new(4)),
+        releases_dir: None,
         bootstrap_hash: None,
     });
     let base_tree = Object::Tree(BTreeMap::new()).record().unwrap();
@@ -412,6 +414,8 @@ async fn resource_app(db: &PgPool) -> (Router, String) {
             db: db.clone(),
             password_jobs: Arc::new(Semaphore::new(4)),
             sync_jobs: Arc::new(Semaphore::new(4)),
+            release_downloads: Arc::new(Semaphore::new(4)),
+            releases_dir: None,
             bootstrap_hash: None,
         }),
         token,

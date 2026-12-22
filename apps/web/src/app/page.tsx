@@ -7,6 +7,7 @@ import { RepoInvitationInbox } from "../components/RepoCollaborators";
 import AccountInvites from "../components/AccountInvites";
 import InviteRegistration from "../components/InviteRegistration";
 import DocsContent from "../components/DocsContent";
+import DownloadsHub from "../components/DownloadsHub";
 import Icon from "../components/Icon";
 import { AuthEmblem, MotionButton, MotionForm, MotionSection, MotionSelection } from "../components/MotionEffects";
 import { request } from "./request";
@@ -15,8 +16,8 @@ import { FlowStateMark } from "../components/FlowStateMark";
 
 type Repository = { owner: string; name: string; default_branch: string; role?: "owner" | "read" | "write" };
 type User = { username: string; display_name: string };
-type WorkspaceView = "repositories" | "invitations" | "access" | "administration" | "docs";
-const viewLabel: Record<WorkspaceView, string> = { repositories: "Repositori", invitations: "Undangan repo", access: "Token CLI", administration: "Administrasi", docs: "Dokumentasi" };
+type WorkspaceView = "repositories" | "invitations" | "access" | "downloads" | "administration" | "docs";
+const viewLabel: Record<WorkspaceView, string> = { repositories: "Repositori", invitations: "Undangan repo", access: "Token CLI", downloads: "Unduhan", administration: "Administrasi", docs: "Dokumentasi" };
 const repoRole = (repo: Repository, username?: string) => repo.owner === username || repo.role === "owner" ? "Pemilik" : repo.role === "write" ? "Write" : repo.role === "read" ? "Read" : "";
 type PersonalToken = { token_id: string; name: string; scopes: string[]; repositories: string[]; created_at: string; expires_at: string };
 
@@ -371,6 +372,7 @@ export default function Home() {
             <button className={`rail-link${workspaceView === "repositories" ? " active" : ""}`} title="Repositori" aria-label="Repositori" aria-current={workspaceView === "repositories" ? "page" : undefined} onClick={() => navigate("repositories")}><Icon name="repository" /><span className="rail-label">Repo</span>{workspaceView === "repositories" && <MotionSelection />}</button>
             <button className={`rail-link${workspaceView === "invitations" ? " active" : ""}`} title="Undangan repo" aria-label="Undangan repo" aria-current={workspaceView === "invitations" ? "page" : undefined} onClick={() => navigate("invitations")}><Icon name="inbox" /><span className="rail-label">Inbox</span>{workspaceView === "invitations" && <MotionSelection />}</button>
             <button className={`rail-link${workspaceView === "access" ? " active" : ""}`} title="Akses token CLI" aria-label="Akses token CLI" aria-current={workspaceView === "access" ? "page" : undefined} onClick={() => navigate("access")}><Icon name="key" /><span className="rail-label">Akses</span>{workspaceView === "access" && <MotionSelection />}</button>
+            <button className={`rail-link${workspaceView === "downloads" ? " active" : ""}`} title="Unduhan & Onboarding" aria-label="Unduhan & Onboarding" aria-current={workspaceView === "downloads" ? "page" : undefined} onClick={() => navigate("downloads")}><Icon name="download" /><span className="rail-label">Unduh</span>{workspaceView === "downloads" && <MotionSelection />}</button>
             {canManageInvites && <button className={`rail-link${workspaceView === "administration" ? " active" : ""}`} title="Administrasi" aria-label="Administrasi" aria-current={workspaceView === "administration" ? "page" : undefined} onClick={() => navigate("administration")}><Icon name="shield" /><span className="rail-label">Admin</span>{workspaceView === "administration" && <MotionSelection />}</button>}
             <button className={`rail-link${workspaceView === "docs" ? " active" : ""}`} title="Dokumentasi" aria-label="Dokumentasi" aria-current={workspaceView === "docs" ? "page" : undefined} onClick={() => navigate("docs")}><Icon name="book" /><span className="rail-label">Docs</span>{workspaceView === "docs" && <MotionSelection />}</button>
           </nav>
@@ -385,13 +387,13 @@ export default function Home() {
           <div className="library-foot"><span className="avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span><span><strong>{user.username}</strong><small>Workspace pribadi</small></span><Icon name="shield" /></div>
         </aside>}
         <div className="work-area" id="workspace-content" ref={workAreaRef} tabIndex={-1}>
-          <header className="workspace-toolbar"><div className="workspace-location"><Icon name={selectedRepository ? "repository" : workspaceView === "access" ? "key" : workspaceView === "docs" ? "book" : workspaceView === "invitations" ? "inbox" : workspaceView === "administration" ? "shield" : "grid"} /><span>{selectedRepository ? `${selectedRepository.owner} / ${selectedRepository.name}` : viewLabel[workspaceView]}</span></div><span className="toolbar-brand">flowstate</span><span className="self-hosted"><Icon name="shield" /> Self-hosted</span></header>
+          <header className="workspace-toolbar"><div className="workspace-location"><Icon name={selectedRepository ? "repository" : workspaceView === "access" ? "key" : workspaceView === "downloads" ? "download" : workspaceView === "docs" ? "book" : workspaceView === "invitations" ? "inbox" : workspaceView === "administration" ? "shield" : "grid"} /><span>{selectedRepository ? `${selectedRepository.owner} / ${selectedRepository.name}` : viewLabel[workspaceView]}</span></div><span className="toolbar-brand">flowstate</span><span className="self-hosted"><Icon name="shield" /> Self-hosted</span></header>
           <div className="workspace-content">
           {error && <p className="message error" role="alert">{error}</p>}
           {notice && <p className="message success" role="status">{notice}</p>}
           {selectedRepository ? <RepoBrowser key={`${selectedRepository.owner}/${selectedRepository.name}`} repository={selectedRepository} token={token} canManage={selectedRepository.owner === user.username} onBack={() => setSelectedRepository(null)} onDeleted={handleRepositoryDeleted} onRenamed={handleRepositoryRenamed} /> : workspaceView === "repositories" ? <RepositoryOverview repositories={repositories} username={user.username} tokenCount={personalTokens.length} filter={repositoryFilter} onFilterChange={setRepositoryFilter} layout={repositoryLayout} onLayoutChange={setRepositoryLayout} onOpen={setSelectedRepository} onCreate={() => setShowRepositoryForm(value => !value)} onAccess={() => navigate("access")} onDocs={() => navigate("docs")} creating={showRepositoryForm} busy={busy} createButtonRef={repoToggleRef}>
             {showRepositoryForm && <MotionForm className="repo-composer" id="repo-composer" onSubmit={createRepository}><div><label htmlFor="repo-name">Nama repo baru</label><p>Repo baru hanya dapat diakses olehmu sampai kamu mengundang kolaborator.</p></div><div className="inline-form"><input id="repo-name" value={repoName} onChange={event => setRepoName(event.target.value.toLowerCase())} pattern={"[a-z0-9][a-z0-9_\\-]*"} maxLength={63} required placeholder="nama-repo" autoFocus /><MotionButton className="dark-button" disabled={busy}>Buat repo<Icon name="plus" /></MotionButton></div></MotionForm>}
-          </RepositoryOverview> : workspaceView === "docs" ? <DocsContent headingId="workspace-docs-title" /> : workspaceView === "invitations" ? <MotionSection className="workspace-settings" aria-labelledby="inbox-title">
+          </RepositoryOverview> : workspaceView === "docs" ? <DocsContent headingId="workspace-docs-title" /> : workspaceView === "downloads" ? <DownloadsHub token={token} /> : workspaceView === "invitations" ? <MotionSection className="workspace-settings" aria-labelledby="inbox-title">
             <div className="page-heading"><div><h1 id="inbox-title">Undangan repo</h1><p>Undangan dari pemilik repo yang bisa kamu terima.</p></div></div>
             <RepoInvitationInbox token={token} onAccepted={() => refreshRepositories(token)} />
           </MotionSection> : showAdministration ? null : <MotionSection className="access-home" aria-labelledby="cli-title">

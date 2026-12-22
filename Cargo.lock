@@ -500,7 +500,9 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "bytes",
  "forge-core",
+ "futures-core",
  "hex",
  "rand_core 0.6.4",
  "serde",

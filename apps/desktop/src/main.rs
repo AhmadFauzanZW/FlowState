@@ -1,4 +1,6 @@
 mod flow;
+mod icons;
+mod theme;
 mod tree_model;
 
 use flow::{ChangeKind, LoadedPatch, PrDetail, PrSummary, RepoSnapshot, SessionToken, StatusEntry};
@@ -15,6 +17,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Root, Sizable, WindowExt,
 };
 use std::{collections::HashMap, env, path::PathBuf, rc::Rc};
+use theme::colors;
 use tree_model::{build_tree, CheckState, NodeMeta};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,10 @@ struct Workbench {
     session_token: Option<SessionToken>,
     tab: SidebarTab,
     changes_view: ChangesView,
+    show_guide: bool,
+    cli_detected: Option<String>,
+    cli_checked: bool,
+    copied_snippet: Option<&'static str>,
     show_output: bool,
     output_log: Vec<String>,
     busy: bool,
@@ -58,7 +65,7 @@ impl Workbench {
     fn new(initial_repo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
         let commit_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Describe your changes…"));
         let diff_state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
         let tree_state = cx.new(|cx| TreeState::new(cx));
 
@@ -69,6 +76,7 @@ impl Workbench {
             }
         });
 
+        let show_guide = initial_repo.is_none();
         let mut this = Self {
             repo_path: initial_repo,
             snapshot: RepoSnapshot::default(),
@@ -83,6 +91,10 @@ impl Workbench {
             session_token: None,
             tab: SidebarTab::Changes,
             changes_view: ChangesView::Tree,
+            show_guide,
+            cli_detected: None,
+            cli_checked: false,
+            copied_snippet: None,
             show_output: false,
             output_log: Vec::new(),
             busy: false,
@@ -93,10 +105,32 @@ impl Workbench {
             _subscriptions: vec![filter_sub],
         };
 
+        this.probe_cli(cx);
         if this.repo_path.is_some() {
             this.refresh(cx);
         }
         this
+    }
+
+    fn probe_cli(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move { flow::probe_flow_cli() });
+        cx.spawn(async move |this, cx| {
+            let detected = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.cli_detected = detected;
+                view.cli_checked = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_snippet(&mut self, key: &'static str, text: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.copied_snippet = Some(key);
+        self.status_message = "Copied command to clipboard.".into();
+        self.is_error = false;
+        cx.notify();
     }
 
     fn log_output(&mut self, msg: String, is_error: bool) {
@@ -149,6 +183,7 @@ impl Workbench {
             if let Some(folder) = rx.await {
                 let _ = this.update(cx, |view, cx| {
                     view.repo_path = Some(folder);
+                    view.show_guide = false;
                     view.selected_entry = None;
                     view.apply_patch(None, cx);
                     view.refresh(cx);
@@ -218,6 +253,7 @@ impl Workbench {
         let Some(repo) = self.repo_path.clone() else {
             return;
         };
+        self.show_guide = false;
         self.selected_entry = Some(entry.clone());
         self.apply_patch(None, cx);
         cx.notify();
@@ -624,6 +660,7 @@ impl Workbench {
                                 match res {
                                     Ok(msg) => {
                                         view.repo_path = Some(dir);
+                                        view.show_guide = false;
                                         view.selected_entry = None;
                                         view.apply_patch(None, cx);
                                         view.log_output(msg, false);
@@ -866,28 +903,287 @@ impl Workbench {
         cx.notify();
     }
 
+    fn render_rail_button(
+        &self,
+        id: &'static str,
+        active: bool,
+        icon: impl IntoElement,
+        badge_count: Option<usize>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(36.))
+            .h(px(36.))
+            .rounded(px(3.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(if active {
+                colors::ACCENT_BORDER.opacity(0.45)
+            } else {
+                colors::TRANSPARENT
+            })
+            .bg(if active {
+                colors::SELECTED_BG
+            } else {
+                colors::TRANSPARENT
+            })
+            .hover(|s| {
+                s.bg(if active {
+                    colors::SELECTED_STRONG
+                } else {
+                    colors::SURFACE
+                })
+            })
+            .when(active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(-6.))
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(colors::ACCENT),
+                )
+            })
+            .child(icon)
+            .when_some(badge_count.filter(|n| *n > 0), |el, n| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(1.))
+                        .px(px(4.))
+                        .rounded_full()
+                        .bg(colors::ACCENT)
+                        .text_color(colors::SIDEBAR)
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(if n > 99 { "99+".into() } else { n.to_string() }),
+                )
+            })
+            .on_click(cx.listener(on_click))
+    }
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let changes_active = !self.show_guide && self.tab == SidebarTab::Changes;
+        let history_active = !self.show_guide && self.tab == SidebarTab::History;
+        let prs_active = !self.show_guide && self.tab == SidebarTab::Prs;
+        let guide_active = self.show_guide;
+        let has_token = self.session_token.is_some();
+        let changes_count = self.snapshot.entries.len();
+        let open_prs_count = self.prs.iter().filter(|p| p.status == "open").count();
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_shrink_0()
+            .w(px(48.))
+            .h_full()
+            .bg(colors::SIDEBAR)
+            .border_r_1()
+            .border_color(colors::BORDER)
+            .pb_2()
+            .child(
+                div()
+                    .id("rail-brand")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .h(px(44.))
+                    .mb_2()
+                    .border_b_1()
+                    .border_color(colors::BORDER)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors::SURFACE))
+                    .child(icons::brand_mark(22., colors::ACCENT))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.show_guide = !view.show_guide || view.repo_path.is_none();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1p5()
+                    .w_full()
+                    .child(self.render_rail_button(
+                        "rail-changes",
+                        changes_active,
+                        icons::changes(
+                            18.,
+                            if changes_active {
+                                colors::ACCENT
+                            } else {
+                                colors::MUTED
+                            },
+                        ),
+                        (changes_count > 0).then_some(changes_count),
+                        |view, _, _, cx| {
+                            view.tab = SidebarTab::Changes;
+                            if view.repo_path.is_some() {
+                                view.show_guide = false;
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.render_rail_button(
+                        "rail-history",
+                        history_active,
+                        icons::history(
+                            18.,
+                            if history_active {
+                                colors::ACCENT
+                            } else {
+                                colors::MUTED
+                            },
+                        ),
+                        None,
+                        |view, _, _, cx| {
+                            view.tab = SidebarTab::History;
+                            if view.repo_path.is_some() {
+                                view.show_guide = false;
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.render_rail_button(
+                        "rail-prs",
+                        prs_active,
+                        icons::pr(
+                            18.,
+                            if prs_active {
+                                colors::ACCENT
+                            } else {
+                                colors::MUTED
+                            },
+                        ),
+                        (open_prs_count > 0).then_some(open_prs_count),
+                        |view, _, _, cx| {
+                            view.tab = SidebarTab::Prs;
+                            if view.repo_path.is_some() {
+                                view.show_guide = false;
+                            }
+                            if view.remote_and_token().is_some() {
+                                view.load_prs(cx);
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.render_rail_button(
+                        "rail-guide",
+                        guide_active,
+                        icons::book(
+                            18.,
+                            if guide_active {
+                                colors::ACCENT
+                            } else {
+                                colors::MUTED
+                            },
+                        ),
+                        None,
+                        |view, _, _, cx| {
+                            view.show_guide = true;
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .mt_auto()
+                    .pt_2()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1p5()
+                    .border_t_1()
+                    .border_color(colors::BORDER)
+                    .child(self.render_rail_button(
+                        "rail-log",
+                        self.show_output,
+                        icons::terminal(
+                            17.,
+                            if self.show_output {
+                                colors::ACCENT
+                            } else {
+                                colors::MUTED
+                            },
+                        ),
+                        None,
+                        |view, _, _, cx| {
+                            view.show_output = !view.show_output;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("rail-token")
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if has_token {
+                                colors::POSITIVE_BORDER
+                            } else {
+                                colors::BORDER
+                            })
+                            .bg(if has_token {
+                                colors::POSITIVE_BG
+                            } else {
+                                colors::TRANSPARENT
+                            })
+                            .hover(|s| s.bg(colors::SURFACE))
+                            .child(icons::key(
+                                16.,
+                                if has_token {
+                                    colors::POSITIVE
+                                } else {
+                                    colors::MUTED
+                                },
+                            ))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_token_dialog(window, cx);
+                            })),
+                    ),
+            )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let repo_label = self
             .repo_path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "No workspace open".into());
-        let repo_full = self
-            .repo_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+            .unwrap_or_else(|| "Get Started".into());
         let ab_badge = self.snapshot.ahead_behind.as_ref().map(|ab| {
-            format!("↑{} ↓{}", ab.ahead, ab.behind)
+            (ab.ahead, ab.behind)
         });
-
         let remote_label = self
             .snapshot
             .remote
             .clone()
-            .unwrap_or_else(|| "+ Remote".into());
+            .unwrap_or_else(|| "Link remote".into());
         let has_remote = self.snapshot.remote.is_some() && self.snapshot.origin.is_some();
         let has_token = self.session_token.is_some();
         let can_sync = has_remote && has_token && !self.busy && !self.snapshot.pending_recovery;
@@ -896,55 +1192,106 @@ impl Workbench {
             .flex()
             .items_center()
             .justify_between()
-            .px_4()
-            .py_2()
+            .h(px(44.))
+            .pr_3()
             .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
+            .border_color(colors::BORDER)
+            .bg(colors::SIDEBAR)
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .h_full()
                     .gap_2()
                     .overflow_hidden()
+                    // Flush active workspace location tab matching apps/web .workspace-location
                     .child(
                         div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme.accent)
-                            .text_color(theme.accent_foreground)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("FlowState"),
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h_full()
+                            .px_3()
+                            .bg(colors::CANVAS)
+                            .border_r_1()
+                            .border_color(colors::BORDER)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.))
+                                    .bg(colors::ACCENT),
+                            )
+                            .child(icons::folder(14., colors::ACCENT))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::INK)
+                                    .child(if self.show_guide && self.repo_path.is_none() {
+                                        "Onboarding".to_owned()
+                                    } else {
+                                        repo_label
+                                    }),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(repo_label),
-                    )
-                    .when(!repo_full.is_empty(), |el| {
+                    .when(self.repo_path.is_some() && !self.snapshot.branch.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(repo_full),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py(px(3.))
+                                .rounded(px(3.))
+                                .bg(colors::SURFACE)
+                                .border_1()
+                                .border_color(colors::BORDER)
+                                .child(icons::branch(12., colors::ACCENT))
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_xs()
+                                        .text_color(colors::INK)
+                                        .child(self.snapshot.branch.clone()),
+                                ),
                         )
                     })
-                    .when_some(ab_badge, |el, badge| {
+                    .when_some(ab_badge, |el, (ahead, behind)| {
                         el.child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(theme.secondary)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py(px(3.))
+                                .rounded(px(3.))
+                                .bg(colors::SURFACE)
+                                .border_1()
+                                .border_color(colors::BORDER)
                                 .font_family("Consolas")
                                 .text_xs()
-                                .text_color(theme.foreground)
-                                .child(badge),
+                                .child(
+                                    div()
+                                        .text_color(if ahead > 0 {
+                                            colors::POSITIVE
+                                        } else {
+                                            colors::MUTED
+                                        })
+                                        .child(format!("↑{ahead}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if behind > 0 {
+                                            colors::WARNING
+                                        } else {
+                                            colors::MUTED
+                                        })
+                                        .child(format!("↓{behind}")),
+                                ),
                         )
                     }),
             )
@@ -953,22 +1300,23 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .children(self.snapshot.branches.iter().take(2).map(|branch| {
-                        let name = branch.name.clone();
-                        let active = branch.current;
-                        Button::new(SharedString::from(format!("branch-{name}")))
-                            .xsmall()
-                            .label(if active {
-                                format!("* {name}")
-                            } else {
-                                name.clone()
-                            })
-                            .when(active, |b| b.primary())
-                            .disabled(self.busy || self.snapshot.pending_recovery || active)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.switch_branch(name.clone(), cx);
-                            }))
-                    }))
+                    .children(
+                        self.snapshot
+                            .branches
+                            .iter()
+                            .filter(|b| !b.current)
+                            .take(2)
+                            .map(|branch| {
+                                let name = branch.name.clone();
+                                Button::new(SharedString::from(format!("branch-{name}")))
+                                    .xsmall()
+                                    .label(name.clone())
+                                    .disabled(self.busy || self.snapshot.pending_recovery)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.switch_branch(name.clone(), cx);
+                                    }))
+                            }),
+                    )
                     .child(
                         Button::new("new-branch")
                             .xsmall()
@@ -1006,14 +1354,14 @@ impl Workbench {
                         Button::new("push-btn")
                             .xsmall()
                             .label("Push")
+                            .when(can_sync, |b| b.primary())
                             .disabled(!can_sync)
                             .on_click(cx.listener(|view, _, _, cx| view.push(cx))),
                     )
                     .child(
                         Button::new("token-btn")
                             .xsmall()
-                            .label(if has_token { "Token Set" } else { "Token" })
-                            .when(has_token, |b| b.primary())
+                            .label(if has_token { "Token OK" } else { "Token" })
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_token_dialog(window, cx);
                             })),
@@ -1037,7 +1385,7 @@ impl Workbench {
                     .child(
                         Button::new("refresh")
                             .xsmall()
-                            .label("Refresh")
+                            .icon(icons::refresh(13., colors::INK_SOFT))
                             .disabled(self.busy || self.repo_path.is_none())
                             .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
                     ),
@@ -1049,16 +1397,24 @@ impl Workbench {
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .px_4()
             .py_2()
-            .bg(rgb(0x4a1d1d))
+            .bg(colors::NEGATIVE_BG)
             .border_b_1()
-            .border_color(rgb(0x8f3434))
+            .border_color(colors::NEGATIVE_BORDER)
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(0xffd7d7))
-                    .child("Pending checkout recovery (.forge/checkout.json). Mutations are disabled until recovery finishes."),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icons::warning(15., colors::NEGATIVE))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors::NEGATIVE)
+                            .child("Pending checkout recovery (.forge/checkout.json). Mutations are paused until recovery finishes."),
+                    ),
             )
             .child(
                 Button::new("run-recover")
@@ -1071,12 +1427,12 @@ impl Workbench {
 
     fn badge_color(kind: ChangeKind) -> Rgba {
         match kind {
-            ChangeKind::StagedAdd => rgb(0x4ec98f),
-            ChangeKind::StagedModify => rgb(0x73daca),
-            ChangeKind::StagedDelete => rgb(0xf7768e),
-            ChangeKind::Modified => rgb(0xe5b567),
-            ChangeKind::Deleted => rgb(0xe06c75),
-            ChangeKind::Untracked => rgb(0x7aa2f7),
+            ChangeKind::StagedAdd => colors::POSITIVE,
+            ChangeKind::StagedModify => colors::TEAL,
+            ChangeKind::StagedDelete => colors::NEGATIVE,
+            ChangeKind::Modified => colors::WARNING,
+            ChangeKind::Deleted => colors::NEGATIVE,
+            ChangeKind::Untracked => colors::INFO,
         }
     }
 
@@ -1089,7 +1445,7 @@ impl Workbench {
         let meta_for_menu = meta_map.clone();
         let repo_for_menu = self.repo_path.clone();
 
-        tree(&self.tree_state, move |ix, entry, _selected, _, cx| {
+        tree(&self.tree_state, move |ix, entry, _selected, _, _| {
             let id = entry.item().id.as_ref();
             let Some(meta) = meta_map.get(id).cloned() else {
                 return ListItem::new(ix).child(entry.item().label.clone());
@@ -1104,8 +1460,6 @@ impl Workbench {
             let cb_meta = meta.clone();
             let click_entity = entity_for_row.clone();
             let click_entry = meta.entry.clone();
-            let fg = cx.theme().foreground;
-            let muted = cx.theme().muted_foreground;
 
             let row_content = div()
                 .flex()
@@ -1135,10 +1489,15 @@ impl Workbench {
                                     });
                                 }),
                         )
+                        .when(meta.is_dir, |el| el.child(icons::folder(13., colors::ACCENT)))
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(if meta.is_dir { muted } else { fg })
+                                .text_color(if meta.is_dir {
+                                    colors::INK_SOFT
+                                } else {
+                                    colors::INK
+                                })
                                 .font_weight(if meta.is_dir {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -1150,20 +1509,26 @@ impl Workbench {
                 )
                 .child(match &meta.entry {
                     Some(e) => div()
-                        .text_xs()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(2.))
+                        .bg(colors::SURFACE)
+                        .font_family("Consolas")
+                        .text_size(px(10.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(Self::badge_color(e.kind))
                         .child(e.kind.badge())
                         .into_any_element(),
                     None => div()
-                        .text_xs()
-                        .text_color(muted)
+                        .font_family("Consolas")
+                        .text_size(px(10.))
+                        .text_color(colors::MUTED)
                         .child(format!("{}/{}", meta.staged_count, meta.file_count))
                         .into_any_element(),
                 });
 
             ListItem::new(ix)
-                .h(px(26.))
+                .h(px(28.))
                 .selected(is_selected)
                 .when_some(click_entry, |item, e| {
                     item.on_click(move |_, _, cx| {
@@ -1261,10 +1626,6 @@ impl Workbench {
         items: Vec<StatusEntry>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (muted, fg, accent) = {
-            let t = cx.theme();
-            (t.muted_foreground, t.foreground, t.accent)
-        };
         let disabled = self.busy || self.snapshot.pending_recovery;
 
         div()
@@ -1273,12 +1634,25 @@ impl Workbench {
             .gap_1()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .px_2()
                     .py_0p5()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(format!("{title} ({})", items.len())),
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::MUTED)
+                            .child(title.to_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.))
+                            .text_color(colors::MUTED)
+                            .child(items.len().to_string()),
+                    ),
             )
             .children(items.into_iter().map(|entry| {
                 let is_selected = self
@@ -1305,21 +1679,31 @@ impl Workbench {
                 };
 
                 div()
-                    .id(SharedString::from(format!("flat-{}-{}", entry.kind.badge(), entry.path)))
+                    .id(SharedString::from(format!(
+                        "flat-{}-{}",
+                        entry.kind.badge(),
+                        entry.path
+                    )))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .px_2()
-                    .py_1()
-                    .rounded_sm()
+                    .py_1p5()
+                    .rounded(px(3.))
                     .cursor_pointer()
-                    .bg(if is_selected {
-                        accent.opacity(0.22)
+                    .border_1()
+                    .border_color(if is_selected {
+                        colors::ACCENT_BORDER.opacity(0.6)
                     } else {
-                        transparent_black()
+                        colors::TRANSPARENT
                     })
-                    .hover(|s| s.bg(accent.opacity(0.12)))
+                    .bg(if is_selected {
+                        colors::SELECTED_BG
+                    } else {
+                        colors::TRANSPARENT
+                    })
+                    .hover(|s| s.bg(colors::SURFACE))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.select_entry(sel_entry.clone(), cx);
                     }))
@@ -1331,7 +1715,12 @@ impl Workbench {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(2.))
+                                    .bg(colors::SURFACE)
+                                    .font_family("Consolas")
+                                    .text_size(px(10.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(Self::badge_color(entry.kind))
                                     .child(entry.kind.badge()),
@@ -1339,7 +1728,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(fg)
+                                    .text_color(colors::INK)
                                     .truncate()
                                     .child(entry.path.clone()),
                             ),
@@ -1386,10 +1775,6 @@ impl Workbench {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (sidebar_bg, border_color, muted_fg, accent_color, fg_color) = {
-            let t = cx.theme();
-            (t.sidebar, t.border, t.muted_foreground, t.accent, t.foreground)
-        };
         let staged_count = self
             .snapshot
             .entries
@@ -1399,85 +1784,120 @@ impl Workbench {
         let filter = self.filter_input.read(cx).value().to_string();
         let needle = filter.trim().to_ascii_lowercase();
 
+        let title = match self.tab {
+            SidebarTab::Changes => format!("Changes · {}", self.snapshot.entries.len()),
+            SidebarTab::History => format!("History · {}", self.snapshot.commits.len()),
+            SidebarTab::Prs => format!("Pull Requests · {}", self.prs.len()),
+        };
+
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(sidebar_bg)
+            .bg(colors::SIDEBAR)
             .border_r_1()
-            .border_color(border_color)
+            .border_color(colors::BORDER)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_1()
-                    .p_2()
+                    .gap_2()
+                    .h(px(40.))
+                    .px_3()
                     .border_b_1()
-                    .border_color(border_color)
+                    .border_color(colors::BORDER)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
+                            .child(match self.tab {
+                                SidebarTab::Changes => icons::changes(14., colors::ACCENT),
+                                SidebarTab::History => icons::history(14., colors::ACCENT),
+                                SidebarTab::Prs => icons::pr(14., colors::ACCENT),
+                            })
                             .child(
-                                Button::new("tab-changes")
-                                    .xsmall()
-                                    .label(format!("Changes ({})", self.snapshot.entries.len()))
-                                    .when(self.tab == SidebarTab::Changes, |b| b.primary())
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.tab = SidebarTab::Changes;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("tab-history")
-                                    .xsmall()
-                                    .label(format!("History ({})", self.snapshot.commits.len()))
-                                    .when(self.tab == SidebarTab::History, |b| b.primary())
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.tab = SidebarTab::History;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("tab-prs")
-                                    .xsmall()
-                                    .label(format!("PRs ({})", self.prs.len()))
-                                    .when(self.tab == SidebarTab::Prs, |b| b.primary())
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.tab = SidebarTab::Prs;
-                                        if view.remote_and_token().is_some() {
-                                            view.load_prs(cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::INK)
+                                    .child(title),
                             ),
                     )
                     .when(self.tab == SidebarTab::Changes, |el| {
                         el.child(
-                            Button::new("toggle-view")
-                                .xsmall()
-                                .label(match self.changes_view {
-                                    ChangesView::Tree => "Tree",
-                                    ChangesView::Flat => "Flat",
-                                })
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.changes_view = match view.changes_view {
-                                        ChangesView::Tree => ChangesView::Flat,
-                                        ChangesView::Flat => ChangesView::Tree,
-                                    };
-                                    cx.notify();
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .border_1()
+                                .border_color(colors::BORDER)
+                                .rounded(px(3.))
+                                .child(
+                                    div()
+                                        .id("view-tree")
+                                        .px_1p5()
+                                        .py(px(3.))
+                                        .cursor_pointer()
+                                        .bg(if self.changes_view == ChangesView::Tree {
+                                            colors::SELECTED_BG
+                                        } else {
+                                            colors::TRANSPARENT
+                                        })
+                                        .child(icons::tree(
+                                            13.,
+                                            if self.changes_view == ChangesView::Tree {
+                                                colors::ACCENT
+                                            } else {
+                                                colors::MUTED
+                                            },
+                                        ))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.changes_view = ChangesView::Tree;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("view-flat")
+                                        .px_1p5()
+                                        .py(px(3.))
+                                        .border_l_1()
+                                        .border_color(colors::BORDER)
+                                        .cursor_pointer()
+                                        .bg(if self.changes_view == ChangesView::Flat {
+                                            colors::SELECTED_BG
+                                        } else {
+                                            colors::TRANSPARENT
+                                        })
+                                        .child(icons::list(
+                                            13.,
+                                            if self.changes_view == ChangesView::Flat {
+                                                colors::ACCENT
+                                            } else {
+                                                colors::MUTED
+                                            },
+                                        ))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.changes_view = ChangesView::Flat;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     }),
             )
             .when(self.tab == SidebarTab::Changes, |el| {
                 el.child(
                     div()
-                        .px_2()
-                        .pt_2()
-                        .child(Input::new(&self.filter_input)),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(colors::BORDER)
+                        .child(icons::search(13., colors::MUTED))
+                        .child(div().flex_1().child(Input::new(&self.filter_input))),
                 )
             })
             .child(
@@ -1490,14 +1910,33 @@ impl Workbench {
                         SidebarTab::Changes => {
                             if self.snapshot.entries.is_empty() {
                                 div()
-                                    .p_3()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(if self.repo_path.is_none() {
-                                        "No workspace open."
-                                    } else {
-                                        "Working tree clean."
-                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
+                                    .p_6()
+                                    .child(icons::check(20., colors::POSITIVE))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::INK)
+                                            .child(if self.repo_path.is_none() {
+                                                "No workspace open"
+                                            } else {
+                                                "Working tree clean"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors::MUTED)
+                                            .child(if self.repo_path.is_none() {
+                                                "Open or clone a repository from the guide."
+                                            } else {
+                                                "Edits will appear here automatically."
+                                            }),
+                                    )
                                     .into_any_element()
                             } else {
                                 match self.changes_view {
@@ -1556,19 +1995,18 @@ impl Workbench {
                             .flex_col()
                             .gap_1p5()
                             .children(self.snapshot.commits.iter().map(|commit| {
-                                let parent_tag = if commit.parents.len() > 1 {
-                                    format!("merge ({})", commit.parents.len())
-                                } else {
-                                    String::new()
-                                };
+                                let is_merge = commit.parents.len() > 1;
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_0p5()
-                                    .px_2()
-                                    .py_1p5()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(accent_color.opacity(0.08)))
+                                    .gap_1()
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(colors::BORDER)
+                                    .bg(colors::CANVAS)
+                                    .hover(|s| s.bg(colors::SURFACE))
                                     .child(
                                         div()
                                             .flex()
@@ -1577,44 +2015,69 @@ impl Workbench {
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .font_family("Consolas")
-                                                    .text_xs()
-                                                    .text_color(rgb(0x7aa2f7))
-                                                    .child(commit.short_id.clone()),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.))
+                                                            .h(px(6.))
+                                                            .rounded_full()
+                                                            .bg(if is_merge {
+                                                                colors::ACCENT
+                                                            } else {
+                                                                colors::FOCUS
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family("Consolas")
+                                                            .text_xs()
+                                                            .text_color(colors::FOCUS)
+                                                            .child(commit.short_id.clone()),
+                                                    )
+                                                    .when(is_merge, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded(px(2.))
+                                                                .bg(colors::SELECTED_BG)
+                                                                .text_size(px(10.))
+                                                                .text_color(colors::ACCENT)
+                                                                .child(format!(
+                                                                    "merge · {}",
+                                                                    commit.parents.len()
+                                                                )),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(muted_fg)
+                                                    .text_size(px(10.))
+                                                    .text_color(colors::MUTED)
                                                     .child(flow::format_timestamp(commit.timestamp)),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(fg_color)
+                                            .text_color(colors::INK)
                                             .truncate()
                                             .child(commit.message.clone()),
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .child(commit.username.clone())
-                                            .when(!parent_tag.is_empty(), |el| {
-                                                el.child(parent_tag)
-                                            }),
+                                            .text_size(px(10.))
+                                            .text_color(colors::MUTED)
+                                            .child(commit.username.clone()),
                                     )
                             }))
                             .when(self.snapshot.commits.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .p_2()
+                                        .p_4()
                                         .text_xs()
-                                        .text_color(muted_fg)
+                                        .text_color(colors::MUTED)
                                         .child("No commits yet."),
                                 )
                             })
@@ -1627,17 +2090,22 @@ impl Workbench {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_2()
-                                    .p_2()
+                                    .gap_2p5()
+                                    .p_3()
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(colors::BORDER)
+                                    .bg(colors::CANVAS)
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(muted_fg)
-                                            .child("Configure a remote repository to manage PRs."),
+                                            .text_color(colors::INK_SOFT)
+                                            .child("Link a remote repository to browse and merge pull requests."),
                                     )
                                     .child(
                                         Button::new("prs-config-remote")
                                             .small()
+                                            .primary()
                                             .label("Configure Remote")
                                             .disabled(
                                                 self.busy
@@ -1653,19 +2121,23 @@ impl Workbench {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_2()
-                                    .p_2()
+                                    .gap_2p5()
+                                    .p_3()
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(colors::BORDER)
+                                    .bg(colors::CANVAS)
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(muted_fg)
-                                            .child("Set a RAM-only FORGE_TOKEN to load PRs."),
+                                            .text_color(colors::INK_SOFT)
+                                            .child("Set a RAM-only FORGE_TOKEN to load pull requests securely."),
                                     )
                                     .child(
                                         Button::new("prs-set-token")
                                             .small()
                                             .primary()
-                                            .label("Set Token")
+                                            .label("Set RAM Token")
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.open_token_dialog(window, cx);
                                             })),
@@ -1681,11 +2153,11 @@ impl Workbench {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap_1p5()
                                             .child(
                                                 Button::new("pr-refresh")
                                                     .xsmall()
-                                                    .label("Refresh PRs")
+                                                    .label("Refresh")
                                                     .disabled(self.busy)
                                                     .on_click(cx.listener(|view, _, _, cx| {
                                                         view.load_prs(cx);
@@ -1707,27 +2179,43 @@ impl Workbench {
                                     .children(self.prs.iter().map(|pr| {
                                         let num = pr.number;
                                         let active = selected_num == Some(num);
-                                        let status_color = if pr.status == "merged" {
-                                            rgb(0xbb9af7)
-                                        } else {
-                                            rgb(0x4ec98f)
-                                        };
+                                        let (pill_fg, pill_bg, pill_border) =
+                                            if pr.status == "merged" {
+                                                (
+                                                    colors::ACCENT,
+                                                    colors::SELECTED_BG,
+                                                    colors::ACCENT_BORDER,
+                                                )
+                                            } else {
+                                                (
+                                                    colors::POSITIVE,
+                                                    colors::POSITIVE_BG,
+                                                    colors::POSITIVE_BORDER,
+                                                )
+                                            };
                                         div()
                                             .id(SharedString::from(format!("pr-{num}")))
                                             .flex()
                                             .flex_col()
-                                            .gap_0p5()
-                                            .px_2()
-                                            .py_1p5()
-                                            .rounded_sm()
+                                            .gap_1()
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded(px(3.))
                                             .cursor_pointer()
-                                            .bg(if active {
-                                                accent_color.opacity(0.22)
+                                            .border_1()
+                                            .border_color(if active {
+                                                colors::ACCENT_BORDER
                                             } else {
-                                                transparent_black()
+                                                colors::BORDER
                                             })
-                                            .hover(|s| s.bg(accent_color.opacity(0.10)))
+                                            .bg(if active {
+                                                colors::SELECTED_BG
+                                            } else {
+                                                colors::CANVAS
+                                            })
+                                            .hover(|s| s.bg(colors::SURFACE))
                                             .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.show_guide = false;
                                                 view.select_pr(num, cx);
                                             }))
                                             .child(
@@ -1739,37 +2227,45 @@ impl Workbench {
                                                         div()
                                                             .font_family("Consolas")
                                                             .text_xs()
-                                                            .text_color(fg_color)
+                                                            .text_color(colors::MUTED)
                                                             .child(format!("#{num}")),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded(px(2.))
+                                                            .border_1()
+                                                            .border_color(pill_border)
+                                                            .bg(pill_bg)
+                                                            .text_size(px(10.))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(status_color)
+                                                            .text_color(pill_fg)
                                                             .child(pr.status.clone()),
                                                     ),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(fg_color)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(colors::INK)
                                                     .truncate()
                                                     .child(pr.title.clone()),
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(muted_fg)
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.))
+                                                    .text_color(colors::MUTED)
                                                     .child(format!("{} → {}", pr.source, pr.target)),
                                             )
                                     }))
                                     .when(self.prs.is_empty(), |el| {
                                         el.child(
                                             div()
-                                                .p_2()
+                                                .p_3()
                                                 .text_xs()
-                                                .text_color(muted_fg)
+                                                .text_color(colors::MUTED)
                                                 .child("No pull requests yet."),
                                         )
                                     })
@@ -1784,13 +2280,42 @@ impl Workbench {
                     .flex_col()
                     .gap_2()
                     .p_3()
+                    .bg(colors::SIDEBAR)
                     .border_t_1()
-                    .border_color(border_color)
+                    .border_color(colors::BORDER)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::MUTED)
+                                    .child("COMMIT MESSAGE"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.))
+                                    .text_color(if staged_count > 0 {
+                                        colors::POSITIVE
+                                    } else {
+                                        colors::MUTED
+                                    })
+                                    .child(format!("{staged_count} staged")),
+                            ),
+                    )
                     .child(Input::new(&self.commit_input))
                     .child(
                         Button::new("commit-btn")
                             .primary()
-                            .label(format!("Commit Staged ({staged_count})"))
+                            .label(if staged_count > 0 {
+                                format!("Commit {staged_count} staged file(s)")
+                            } else {
+                                "Stage files to commit".to_owned()
+                            })
                             .disabled(
                                 self.busy
                                     || self.snapshot.pending_recovery
@@ -1803,13 +2328,12 @@ impl Workbench {
     }
 
     fn render_pr_detail_pane(&self, pr: &PrDetail, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let can_merge = pr.status == "open" && !self.busy && !self.snapshot.pending_recovery;
         let pr_clone = pr.clone();
-        let status_color = if pr.status == "merged" {
-            rgb(0xbb9af7)
+        let (pill_fg, pill_bg, pill_border) = if pr.status == "merged" {
+            (colors::ACCENT, colors::SELECTED_BG, colors::ACCENT_BORDER)
         } else {
-            rgb(0x4ec98f)
+            (colors::POSITIVE, colors::POSITIVE_BG, colors::POSITIVE_BORDER)
         };
         let protected_note = pr.review.is_some();
 
@@ -1817,20 +2341,23 @@ impl Workbench {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.background)
-            .p_5()
-            .gap_4()
+            .bg(colors::CANVAS)
+            .p_6()
+            .gap_5()
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
-                    .gap_3()
+                    .gap_4()
+                    .pb_4()
+                    .border_b_1()
+                    .border_color(colors::BORDER)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
@@ -1840,14 +2367,14 @@ impl Workbench {
                                         div()
                                             .font_family("Consolas")
                                             .text_sm()
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(colors::MUTED)
                                             .child(format!("#{}", pr.number)),
                                     )
                                     .child(
                                         div()
-                                            .text_base()
+                                            .text_lg()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
+                                            .text_color(colors::INK)
                                             .child(pr.title.clone()),
                                     ),
                             )
@@ -1859,13 +2386,20 @@ impl Workbench {
                                     .text_xs()
                                     .child(
                                         div()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded(px(3.))
+                                            .border_1()
+                                            .border_color(pill_border)
+                                            .bg(pill_bg)
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(status_color)
+                                            .text_color(pill_fg)
                                             .child(pr.status.clone()),
                                     )
                                     .child(
                                         div()
-                                            .text_color(theme.muted_foreground)
+                                            .font_family("Consolas")
+                                            .text_color(colors::INK_SOFT)
                                             .child(format!("{} → {}", pr.source, pr.target)),
                                     ),
                             ),
@@ -1887,52 +2421,67 @@ impl Workbench {
                     div()
                         .font_family("Consolas")
                         .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_color(colors::MUTED)
                         .child(format!("Merged head: {head}")),
                 )
             })
             .when(protected_note, |el| {
                 el.child(
                     div()
+                        .flex()
+                        .items_start()
+                        .gap_2p5()
                         .p_3()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child("Branch protection is enabled on this target branch. Approvals and protected merges require an authorized web session in apps/web (PATs cannot approve or merge protected PRs)."),
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(colors::WARNING_BORDER)
+                        .bg(colors::WARNING_BG)
+                        .child(icons::shield(15., colors::WARNING))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors::WARNING)
+                                .child("Branch protection is active on this target branch. Approvals and protected merges require an authorized web session in apps/web."),
+                        ),
                 )
             })
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Changed Paths ({})", pr.changed_paths.len())),
+                            .text_color(colors::MUTED)
+                            .child(format!("CHANGED PATHS ({})", pr.changed_paths.len())),
                     )
                     .child(
                         div()
                             .id("pr-paths-scroll")
                             .flex()
                             .flex_col()
-                            .gap_0p5()
+                            .p_2()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(colors::BORDER)
+                            .bg(colors::SIDEBAR)
                             .overflow_y_scroll()
                             .font_family("Consolas")
                             .text_xs()
                             .children(pr.changed_paths.iter().map(|path| {
                                 div()
-                                    .py_0p5()
-                                    .text_color(theme.foreground)
+                                    .px_2()
+                                    .py_1()
+                                    .text_color(colors::INK_SOFT)
                                     .child(path.clone())
                             }))
                             .when(pr.changed_paths.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_color(theme.muted_foreground)
+                                        .p_2()
+                                        .text_color(colors::MUTED)
                                         .child("No changed path summary returned."),
                                 )
                             }),
@@ -1940,100 +2489,250 @@ impl Workbench {
             )
     }
 
-    fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.tab == SidebarTab::Prs {
-            if let Some(pr) = &self.selected_pr {
-                return self.render_pr_detail_pane(pr, cx).into_any_element();
-            }
-        }
-        let theme = cx.theme();
-
-        if self.repo_path.is_none() {
-            return div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .bg(theme.background)
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Open a FlowState repository to begin"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("GPUI + gpui-component local VCS workbench"),
-                )
-                .child(
-                    Button::new("empty-open")
-                        .primary()
-                        .label("Open Folder")
-                        .on_click(cx.listener(|view, _, _, cx| view.open_folder_dialog(cx))),
-                )
-                .into_any_element();
-        }
-
-        let Some(patch) = &self.active_patch else {
-            return div()
-                .flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .bg(theme.background)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(if self.snapshot.entries.is_empty() {
-                    "Working tree clean."
-                } else {
-                    "Select a file to inspect its read-only diff."
-                })
-                .into_any_element();
-        };
-
+    fn render_snippet_card(
+        &self,
+        key: &'static str,
+        title: &'static str,
+        command: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let copied = self.copied_snippet == Some(key);
         div()
             .flex()
             .flex_col()
-            .size_full()
-            .bg(theme.background)
+            .gap_2()
+            .p_3()
+            .rounded(px(3.))
+            .border_1()
+            .border_color(colors::BORDER)
+            .bg(colors::SIDEBAR)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_4()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::INK)
+                            .child(title),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("copy-{key}")))
+                            .xsmall()
+                            .icon(if copied {
+                                icons::check(12., colors::POSITIVE)
+                            } else {
+                                icons::copy(12., colors::INK_SOFT)
+                            })
+                            .label(if copied { "Copied" } else { "Copy" })
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_snippet(key, command, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
                     .py_2()
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .rounded(px(3.))
+                    .bg(colors::CANVAS)
+                    .border_1()
+                    .border_color(colors::BORDER)
+                    .font_family("Consolas")
+                    .text_xs()
+                    .text_color(colors::ACCENT_TEXT)
+                    .child(command),
+            )
+    }
+
+    fn render_checklist_row(
+        &self,
+        step: &'static str,
+        title: &'static str,
+        detail: String,
+        done: bool,
+        action_id: &'static str,
+        action_label: &'static str,
+        on_action: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2p5()
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if done {
+                colors::POSITIVE_BORDER
+            } else {
+                colors::BORDER
+            })
+            .bg(if done {
+                colors::POSITIVE_BG
+            } else {
+                colors::SIDEBAR
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .w(px(24.))
+                            .h(px(24.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if done {
+                                colors::POSITIVE
+                            } else {
+                                colors::BORDER_STRONG
+                            })
+                            .bg(colors::CANVAS)
+                            .child(if done {
+                                icons::check(13., colors::POSITIVE).into_any_element()
+                            } else {
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.))
+                                    .text_color(colors::MUTED)
+                                    .child(step)
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .font_family("Consolas")
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(patch.path.clone()),
+                                    .text_color(colors::INK)
+                                    .child(title),
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme.secondary)
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(patch.mode_label.clone()),
+                                    .text_color(if done {
+                                        colors::POSITIVE
+                                    } else {
+                                        colors::MUTED
+                                    })
+                                    .truncate()
+                                    .child(detail),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new(action_id)
+                    .xsmall()
+                    .when(!done, |b| b.primary())
+                    .label(action_label)
+                    .on_click(cx.listener(on_action)),
+            )
+    }
+
+    fn render_onboarding_hub(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cli_ok = self.cli_detected.is_some();
+        let cli_detail = match (&self.cli_detected, self.cli_checked) {
+            (Some(path), _) => format!("Detected: {path}"),
+            (None, true) => "Not found on PATH. Run the FlowState installer or set FORGE_FLOW_BIN.".into(),
+            (None, false) => "Checking local `flow` binary…".into(),
+        };
+        let has_token = self.session_token.is_some();
+        let has_repo = self.repo_path.is_some();
+        let has_remote = self.snapshot.remote.is_some() && self.snapshot.origin.is_some();
+
+        div()
+            .id("onboarding-scroll")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .bg(colors::CANVAS)
+            .p_6()
+            .gap_5()
+            // Hero header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .p_5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(colors::BORDER)
+                    .bg(colors::SIDEBAR)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(48.))
+                                    .h(px(48.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(colors::ACCENT_BORDER)
+                                    .bg(colors::SELECTED_BG)
+                                    .child(icons::brand_mark(28., colors::ACCENT)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors::INK)
+                                                    .child("FlowState Desktop"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .rounded(px(2.))
+                                                    .border_1()
+                                                    .border_color(colors::ACCENT_BORDER)
+                                                    .bg(colors::SELECTED_BG)
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.))
+                                                    .text_color(colors::ACCENT)
+                                                    .child("forge-v1"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors::MUTED)
+                                            .child("Self-hosted code collaboration workbench. Stage cleanly, inspect diffs, and sync over HTTPS with zero Git dependency."),
+                                    ),
                             ),
                     )
                     .child(
@@ -2041,6 +2740,317 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(
+                                Button::new("hero-open")
+                                    .primary()
+                                    .icon(icons::folder(14., colors::ACCENT_TEXT))
+                                    .label("Open Workspace")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_folder_dialog(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("hero-clone")
+                                    .icon(icons::cloud(14., colors::INK))
+                                    .label("Clone Repo")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_clone_dialog(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Interactive setup checklist
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::MUTED)
+                            .child("GETTING STARTED CHECKLIST"),
+                    )
+                    .child(self.render_checklist_row(
+                        "1",
+                        "Verify FlowState CLI (`flow`)",
+                        cli_detail,
+                        cli_ok,
+                        "step-check-cli",
+                        if cli_ok { "Re-check" } else { "Check Again" },
+                        |view, _, _, cx| view.probe_cli(cx),
+                        cx,
+                    ))
+                    .child(self.render_checklist_row(
+                        "2",
+                        "Load a RAM-only FORGE_TOKEN",
+                        if has_token {
+                            "Token stored in memory for this session only (never saved to disk).".into()
+                        } else {
+                            "Create a scoped Read/Write token under Token CLI on the web, then paste it here.".into()
+                        },
+                        has_token,
+                        "step-token",
+                        if has_token { "Manage" } else { "Set Token" },
+                        |view, _, window, cx| view.open_token_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.render_checklist_row(
+                        "3",
+                        "Open or clone a local workspace",
+                        self.repo_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "Choose an existing .forge folder or clone from your FlowState server.".into()),
+                        has_repo,
+                        "step-open",
+                        if has_repo { "Switch" } else { "Open Folder" },
+                        |view, _, _, cx| view.open_folder_dialog(cx),
+                        cx,
+                    ))
+                    .child(self.render_checklist_row(
+                        "4",
+                        "Link remote repository",
+                        if has_remote {
+                            format!(
+                                "{} on {}",
+                                self.snapshot.remote.as_deref().unwrap_or(""),
+                                self.snapshot.origin.as_deref().unwrap_or("")
+                            )
+                        } else {
+                            "Connect your local workspace to owner/name on your FlowState server.".into()
+                        },
+                        has_remote,
+                        "step-remote",
+                        if has_remote { "Edit" } else { "Link Remote" },
+                        |view, _, window, cx| view.open_remote_dialog(window, cx),
+                        cx,
+                    )),
+            )
+            // Quick terminal tutorial
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::MUTED)
+                            .child("QUICK TERMINAL TUTORIAL"),
+                    )
+                    .child(self.render_snippet_card(
+                        "init-connect",
+                        "Initialize and link an existing project folder",
+                        "flow init\nflow ignore init --detect\nflow connect",
+                        cx,
+                    ))
+                    .child(self.render_snippet_card(
+                        "first-push",
+                        "Stage, commit, and push your first snapshot",
+                        "flow add .\nflow commit -m \"initial commit\"\nflow push",
+                        cx,
+                    )),
+            )
+            // Safety guarantees grid
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(colors::BORDER)
+                            .bg(colors::SIDEBAR)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icons::shield(13., colors::POSITIVE))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::INK)
+                                            .child("RAM-only credentials"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors::MUTED)
+                                    .child("Tokens live only in memory, are wiped on exit, and are redacted from CLI output logs."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(colors::BORDER)
+                            .bg(colors::SIDEBAR)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icons::warning(13., colors::WARNING))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::INK)
+                                            .child("Two-step discard safety"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors::MUTED)
+                                    .child("Staged files must be unstaged before discarding. Untracked files are never deleted automatically."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(colors::BORDER)
+                            .bg(colors::SIDEBAR)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icons::arrow_right(13., colors::FOCUS))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::INK)
+                                            .child("Safe checkout recovery"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors::MUTED)
+                                    .child("If switch or pull is interrupted, a recovery banner lets you roll forward via `flow recover`."),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.show_guide || self.repo_path.is_none() {
+            return self.render_onboarding_hub(cx).into_any_element();
+        }
+        if self.tab == SidebarTab::Prs {
+            if let Some(pr) = &self.selected_pr {
+                return self.render_pr_detail_pane(pr, cx).into_any_element();
+            }
+        }
+
+        let Some(patch) = &self.active_patch else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(colors::CANVAS)
+                .child(icons::brand_mark(36., colors::BORDER_STRONG))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::INK_SOFT)
+                        .child(if self.snapshot.entries.is_empty() {
+                            "Working tree clean — nothing to diff."
+                        } else {
+                            "Select a file in the sidebar to inspect its diff."
+                        }),
+                )
+                .child(
+                    Button::new("empty-open-guide")
+                        .xsmall()
+                        .label("Open Onboarding Guide")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.show_guide = true;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(colors::CANVAS)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(40.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(colors::BORDER)
+                    .bg(colors::SIDEBAR)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::INK)
+                                    .truncate()
+                                    .child(patch.path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(2.))
+                                    .border_1()
+                                    .border_color(colors::BORDER)
+                                    .bg(colors::SURFACE)
+                                    .text_size(px(10.))
+                                    .text_color(colors::INK_SOFT)
+                                    .child(patch.mode_label.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
                             .child(
                                 div()
                                     .flex()
@@ -2050,12 +3060,12 @@ impl Workbench {
                                     .text_xs()
                                     .child(
                                         div()
-                                            .text_color(rgb(0x4ec98f))
+                                            .text_color(colors::POSITIVE)
                                             .child(format!("+{}", patch.additions)),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(0xe06c75))
+                                            .text_color(colors::NEGATIVE)
                                             .child(format!("-{}", patch.deletions)),
                                     ),
                             )
@@ -2085,9 +3095,9 @@ impl Workbench {
                     .overflow_hidden()
                     .child(match &patch.note {
                         Some(note) => div()
-                            .p_4()
+                            .p_5()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(colors::MUTED)
                             .child(note.clone())
                             .into_any_element(),
                         None => Diff::new(&self.diff_state).into_any_element(),
@@ -2096,55 +3106,91 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_output_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_output_drawer(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("output-drawer")
-            .h(px(140.))
+            .h(px(148.))
             .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
+            .border_color(colors::BORDER)
+            .bg(colors::SIDEBAR)
             .overflow_y_scroll()
-            .p_2()
+            .px_3()
+            .py_2()
             .font_family("Consolas")
             .text_xs()
             .children(self.output_log.iter().rev().take(40).map(|line| {
                 div()
                     .py_0p5()
-                    .text_color(theme.foreground)
+                    .text_color(colors::INK_SOFT)
                     .child(line.clone())
             }))
+            .when(self.output_log.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_color(colors::MUTED)
+                        .child("No CLI output yet."),
+                )
+            })
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let text_color: Hsla = if self.is_error {
-            rgb(0xf8b4b4).into()
+        let dot_color = if self.is_error {
+            colors::NEGATIVE
+        } else if self.busy {
+            colors::WARNING
+        } else if self.session_token.is_some() {
+            colors::POSITIVE
         } else {
-            theme.muted_foreground
+            colors::MUTED
         };
+        let short_head = self
+            .snapshot
+            .head
+            .as_deref()
+            .map(|h| &h[..h.len().min(8)])
+            .unwrap_or("unborn");
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .px_4()
-            .py_1()
+            .h(px(28.))
+            .px_3()
             .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .text_xs()
+            .border_color(colors::BORDER)
+            .bg(colors::SIDEBAR)
+            .text_size(px(11.))
             .child(
                 div()
-                    .text_color(text_color)
-                    .truncate()
-                    .child(self.status_message.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_color(if self.is_error {
+                                colors::NEGATIVE
+                            } else {
+                                colors::INK_SOFT
+                            })
+                            .truncate()
+                            .child(self.status_message.clone()),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
+                    .when(self.repo_path.is_some(), |el| {
+                        el.child(
+                            div()
+                                .font_family("Consolas")
+                                .text_color(colors::MUTED)
+                                .child(format!("head:{short_head}")),
+                        )
+                    })
                     .child(
                         Button::new("toggle-output")
                             .xsmall()
@@ -2160,8 +3206,9 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .text_color(theme.muted_foreground)
-                            .child("mutations via `flow` CLI"),
+                            .font_family("Consolas")
+                            .text_color(colors::MUTED)
+                            .child("forge-v1"),
                     ),
             )
     }
@@ -2169,31 +3216,46 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = cx.theme();
         div()
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.render_header(cx))
-            .when(self.snapshot.pending_recovery, |el| {
-                el.child(self.render_recovery_banner(cx))
-            })
+            .bg(colors::CANVAS)
+            .text_color(colors::INK)
+            .child(self.render_rail(cx))
             .child(
-                div().flex_1().overflow_hidden().child(
-                    h_resizable("workbench-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(340.))
-                                .child(self.render_sidebar(cx)),
-                        )
-                        .child(resizable_panel().child(self.render_diff_pane(cx))),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.render_header(cx))
+                    .when(self.snapshot.pending_recovery, |el| {
+                        el.child(self.render_recovery_banner(cx))
+                    })
+                    .child(
+                        div().flex_1().overflow_hidden().child(
+                            if self.repo_path.is_none() && self.show_guide {
+                                self.render_onboarding_hub(cx).into_any_element()
+                            } else {
+                                h_resizable("workbench-split")
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(330.))
+                                            .child(self.render_sidebar(cx)),
+                                    )
+                                    .child(resizable_panel().child(self.render_diff_pane(cx)))
+                                    .into_any_element()
+                            },
+                        ),
+                    )
+                    .when(self.show_output, |el| {
+                        el.child(self.render_output_drawer(cx))
+                    })
+                    .child(self.render_footer(cx)),
             )
-            .when(self.show_output, |el| {
-                el.child(self.render_output_drawer(cx))
-            })
-            .child(self.render_footer(cx))
     }
 }
 
@@ -2209,10 +3271,15 @@ fn main() {
     let initial_repo = initial_repo_from_args();
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
+        theme::apply_termix_dark_theme(cx);
         let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("FlowState".into()),
+                ..Default::default()
+            }),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1280.), px(800.)),
+                size(px(1320.), px(840.)),
                 cx,
             ))),
             ..Default::default()

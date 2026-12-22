@@ -12,10 +12,15 @@ Self-hosted code forge: Rust/Axum API, SQLx/PostgreSQL, Next.js 15/React 19 web 
 | `crates/cli/src/purge.rs` | `flow purge` interactive confirmation, hidden password prompt, and local object GC |
 | `crates/server/src/main.rs` | `forge-server`, Axum routes/auth/transactions |
 | `crates/server/src/purge.rs` | `POST /api/v1/repos/{owner}/{name}/purge` owner password-verified history purge |
+| `crates/server/src/releases.rs` | Session-only auth-gated release manifest, installer scripts, and SHA-256 streaming downloads (`FORGE_RELEASES_DIR`) |
 | `crates/server/migrations/` | PostgreSQL migrations, applied at server startup |
-| `apps/web/src/app/page.tsx` | Setup/login, private repositories and CLI PAT management |
+| `apps/web/src/app/page.tsx` | Setup/login, private repositories, Downloads hub, and CLI PAT management |
+| `apps/web/src/components/DownloadsHub.tsx` | Authenticated downloads, one-liner installers, and onboarding guide |
 | `apps/web/src/components/RepoBrowser.tsx` | Branch/folder browser and text preview |
 | `apps/web/next.config.ts` | `/api/*` rewrite to API origin |
+| `apps/desktop/` | Standalone GPUI `0.3.0` + `gpui-component` `1.1.0` desktop GUI with Termix Dark+ theme and onboarding hub |
+| `.github/workflows/release.yml` | Cross-platform release matrix (Windows `x86_64`, Linux `x86_64`, macOS `aarch64`) + SHA-256 `manifest.json` |
+| `scripts/install.ps1`, `scripts/install.sh` | Authenticated one-liner installers (CLI + optional GUI, SHA-256 verified, guided onboarding) |
 | `scripts/Invoke-TeamAgent.ps1` | Optional local agent dispatcher; requirements below |
 
 `cmd/`, `internal/`, `web/` and `go.mod` retain the historical Go/static-UI implementation. They are not the active deployment or backup model. Current Rust source files are monoliths: coordinate one writer per file.
@@ -145,6 +150,16 @@ Place ignore patterns in `.flowignore` at the workspace root (UTF-8, max 1 MiB, 
 - `flow ignore init [--detect] [--dry-run] [TEMPLATES...]`: append one or more stack templates (space- or comma-separated, auto-detected with `--detect`, or picked interactively when omitted). Note: `env` ignores `.env` and `.env.*`; use `flow add -f .env` or `flow ignore remove .env .env.*` if tracking `.env` intentionally.
 - `flow unstage PATH [PATH ...]` / `flow discard PATH [PATH ...]`: remove paths from staging without touching working files, or restore tracked paths to `HEAD` (untracked files are never deleted by `discard`).
 - `flow add` skips ignored untracked paths during directory walks (still entering ignored directories when a negation rule may re-include descendants, and preserving already-tracked files). Passing an ignored file directly is refused unless `-f` / `--force` is given.
+
+### Authenticated releases & one-liner installers (`FORGE_RELEASES_DIR`)
+
+All release metadata, installer scripts, and binary downloads are **strictly session-only** (PATs and unauthenticated requests are rejected with `401`):
+
+- `GET /api/v1/releases`: returns `{ "configured": bool, "latest": manifest | null }` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- `GET /api/v1/releases/{version}/{asset}`: streams a manifest-listed binary (non-symlink regular file, `<= 256 MiB`, `Content-Disposition: attachment`, `X-FlowState-Sha256`) under a 4-permit semaphore. Logs `release_downloaded` without secrets.
+- `GET /api/v1/releases/scripts/{install.ps1|install.sh}`: serves the embedded installer script matching this repo commit.
+- Build cross-platform bundles via `.github/workflows/release.yml` (`v*` tag or manual dispatch) producing `flow` + `flowstate-desktop` for Windows `x86_64`, Linux `x86_64`, and macOS `aarch64` plus `latest/manifest.json` with SHA-256 checksums. Copy `bundle/latest/*` atomically into `FORGE_RELEASES_DIR/latest/` on the server (readable by uid `1001`). Zero database migrations required.
+- Logged-in users open **Unduhan** in the web navigation rail for direct SHA-256-verified downloads, PowerShell/Bash one-liners (hidden session token prompt, RAM only), and step-by-step onboarding through first push.
 
 ### Managing repositories (`rename` and `delete`)
 
