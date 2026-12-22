@@ -371,13 +371,20 @@ fn lock_workspace(meta: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-fn validate_node(meta: &fs::Metadata, directory: bool) -> Result<()> {
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        ensure!(meta.file_attributes() & 0x400 == 0, "reparse points are unsupported");
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
     }
-    ensure!(!meta.file_type().is_symlink() && if directory { meta.is_dir() } else { meta.is_file() }, "unsupported filesystem entry");
+    meta.file_type().is_symlink()
+}
+
+fn validate_node(meta: &fs::Metadata, directory: bool) -> Result<()> {
+    ensure!(!is_reparse_or_symlink(meta), "reparse points are unsupported");
+    ensure!(if directory { meta.is_dir() } else { meta.is_file() }, "unsupported filesystem entry");
     Ok(())
 }
 
@@ -500,9 +507,21 @@ fn collect_dir_files(
             continue;
         }
         let meta = fs::symlink_metadata(entry.path())?;
+        let child = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
+        if is_reparse_or_symlink(&meta) {
+            let child_prefix = format!("{child}/");
+            let tracked = tree.contains_key(&child)
+                || tree.keys().any(|k| k.starts_with(&child_prefix))
+                || w.state.staged.contains_key(&child)
+                || w.state.staged.keys().any(|k| k.starts_with(&child_prefix));
+            if tracked {
+                validate_node(&meta, meta.is_dir())?;
+            }
+            // Never traverse or report untracked symlinks/reparse points (e.g. Flutter plugin links).
+            continue;
+        }
         let is_dir = meta.is_dir();
         validate_node(&meta, is_dir)?;
-        let child = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
         if is_dir {
             if !force && flowignore.is_ignored(&child, true) && !flowignore.may_unignore_inside(&child) {
                 let child_prefix = format!("{child}/");
@@ -548,9 +567,21 @@ fn collect_untracked_files(
             continue;
         }
         let meta = fs::symlink_metadata(entry.path())?;
+        let child = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
+        if is_reparse_or_symlink(&meta) {
+            let child_prefix = format!("{child}/");
+            let tracked = tree.contains_key(&child)
+                || tree.keys().any(|k| k.starts_with(&child_prefix))
+                || w.state.staged.contains_key(&child)
+                || w.state.staged.keys().any(|k| k.starts_with(&child_prefix));
+            if tracked {
+                validate_node(&meta, meta.is_dir())?;
+            }
+            // Never traverse or report untracked symlinks/reparse points (e.g. Flutter plugin links).
+            continue;
+        }
         let is_dir = meta.is_dir();
         validate_node(&meta, is_dir)?;
-        let child = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
         if is_dir {
             if flowignore.is_ignored(&child, true) && !flowignore.may_unignore_inside(&child) {
                 let child_prefix = format!("{child}/");
