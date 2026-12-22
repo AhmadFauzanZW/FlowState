@@ -1,13 +1,13 @@
 mod flow;
 mod tree_model;
 
-use flow::{ChangeKind, LoadedPatch, RepoSnapshot, StatusEntry};
+use flow::{ChangeKind, LoadedPatch, PrDetail, PrSummary, RepoSnapshot, SessionToken, StatusEntry};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     diff::{Diff, DiffFile, DiffMode, DiffState},
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputContentType, InputEvent, InputState},
     list::ListItem,
     menu::PopupMenuItem,
     resizable::{h_resizable, resizable_panel},
@@ -21,6 +21,7 @@ use tree_model::{build_tree, CheckState, NodeMeta};
 enum SidebarTab {
     Changes,
     History,
+    Prs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,9 @@ struct Workbench {
     diff_mode: DiffMode,
     tree_state: Entity<TreeState>,
     node_meta: HashMap<String, NodeMeta>,
+    prs: Vec<PrSummary>,
+    selected_pr: Option<PrDetail>,
+    session_token: Option<SessionToken>,
     tab: SidebarTab,
     changes_view: ChangesView,
     show_output: bool,
@@ -74,6 +78,9 @@ impl Workbench {
             diff_mode: DiffMode::Unified,
             tree_state,
             node_meta: HashMap::new(),
+            prs: Vec::new(),
+            selected_pr: None,
+            session_token: None,
             tab: SidebarTab::Changes,
             changes_view: ChangesView::Tree,
             show_output: false,
@@ -93,9 +100,10 @@ impl Workbench {
     }
 
     fn log_output(&mut self, msg: String, is_error: bool) {
-        self.status_message = msg.clone();
+        let safe = flow::redact_secret(&msg, self.session_token.as_ref());
+        self.status_message = safe.clone();
         self.is_error = is_error;
-        self.output_log.push(msg);
+        self.output_log.push(safe);
         if self.output_log.len() > 200 {
             self.output_log.remove(0);
         }
@@ -416,6 +424,440 @@ impl Workbench {
         );
     }
 
+    fn open_token_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_token = self.session_token.is_some();
+        let token_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("flowstate_pat_v1_…");
+            state.set_masked(true, window, cx);
+            state
+        });
+        let entity = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let token_input = token_input.clone();
+            let save_entity = entity.clone();
+            let clear_entity = entity.clone();
+            let mut d = dialog
+                .title("FORGE_TOKEN (RAM Only)")
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .child("Stored only in memory for this session and passed via subprocess env. Never saved to disk or logs."),
+                        )
+                        .child(
+                            Input::new(&token_input)
+                                .mask_toggle()
+                                .content_type(InputContentType::Password),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let raw = token_input.read(cx).value().to_string();
+                    token_input.update(cx, |s, cx| s.set_value("", window, cx));
+                    match SessionToken::new(raw) {
+                        Ok(tok) => {
+                            save_entity.update(cx, |view, cx| {
+                                view.session_token = Some(tok);
+                                view.log_output("Session token set in memory.".into(), false);
+                                if view.tab == SidebarTab::Prs {
+                                    view.load_prs(cx);
+                                }
+                                cx.notify();
+                            });
+                            true
+                        }
+                        Err(err) => {
+                            save_entity.update(cx, |view, cx| {
+                                view.log_output(format!("Invalid token: {err}"), true);
+                                cx.notify();
+                            });
+                            false
+                        }
+                    }
+                });
+            if has_token {
+                d = d.child(
+                    div().pt_2().child(
+                        Button::new("clear-token-btn")
+                            .small()
+                            .label("Clear Token from Memory")
+                            .on_click(move |_, window, cx| {
+                                clear_entity.update(cx, |view, cx| {
+                                    if let Some(mut tok) = view.session_token.take() {
+                                        tok.clear();
+                                    }
+                                    view.prs.clear();
+                                    view.selected_pr = None;
+                                    view.log_output("Session token cleared from memory.".into(), false);
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                );
+            }
+            d
+        });
+    }
+
+    fn open_remote_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.snapshot.pending_recovery || self.repo_path.is_none() {
+            return;
+        }
+        let default_origin = self
+            .snapshot
+            .origin
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+        let default_repo = self.snapshot.remote.clone().unwrap_or_default();
+        let replace = self.snapshot.remote.is_some();
+        let server_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("https://forge.example.com");
+            s.set_value(default_origin, window, cx);
+            s
+        });
+        let slug_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("owner/name");
+            s.set_value(default_repo, window, cx);
+            s
+        });
+        let entity = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let server_input = server_input.clone();
+            let slug_input = slug_input.clone();
+            let entity = entity.clone();
+            dialog
+                .title(if replace {
+                    "Update Remote"
+                } else {
+                    "Add Remote"
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_xs().child("Server origin (HTTPS or loopback HTTP)"))
+                        .child(Input::new(&server_input))
+                        .child(div().text_xs().child("Repository (owner/name)"))
+                        .child(Input::new(&slug_input)),
+                )
+                .on_ok(move |_, _, cx| {
+                    let server = server_input.read(cx).value().to_string();
+                    let slug = slug_input.read(cx).value().to_string();
+                    entity.update(cx, |view, cx| {
+                        let label = format!("Configuring remote `{}`", slug.trim());
+                        view.run_repo_action(
+                            label,
+                            move |repo| flow::configure_remote(&repo, &server, &slug, replace),
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    fn open_clone_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.session_token.is_none() {
+            self.log_output("Set FORGE_TOKEN first before cloning.".into(), true);
+            self.open_token_dialog(window, cx);
+            return;
+        }
+        let server_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("http://127.0.0.1:8080");
+            s.set_value("http://127.0.0.1:8080", window, cx);
+            s
+        });
+        let slug_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/name"));
+        let dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("C:\\path\\to\\new-folder"));
+        let entity = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let server_input = server_input.clone();
+            let slug_input = slug_input.clone();
+            let dir_input = dir_input.clone();
+            let entity = entity.clone();
+            dialog
+                .title("Clone Repository")
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_xs().child("Server origin (HTTPS or loopback HTTP)"))
+                        .child(Input::new(&server_input))
+                        .child(div().text_xs().child("Repository (owner/name)"))
+                        .child(Input::new(&slug_input))
+                        .child(div().text_xs().child("Target local folder"))
+                        .child(Input::new(&dir_input)),
+                )
+                .on_ok(move |_, _, cx| {
+                    let server = server_input.read(cx).value().to_string();
+                    let slug = slug_input.read(cx).value().to_string();
+                    let dir = PathBuf::from(dir_input.read(cx).value().trim().to_owned());
+                    if dir.as_os_str().is_empty() {
+                        return false;
+                    }
+                    entity.update(cx, |view, cx| {
+                        let Some(token) = view.session_token.clone() else {
+                            view.log_output("Session token not set.".into(), true);
+                            return;
+                        };
+                        view.busy = true;
+                        view.status_message = format!("Cloning `{}`…", slug.trim());
+                        view.is_error = false;
+                        cx.notify();
+                        let dir_for_task = dir.clone();
+                        let task = cx.background_executor().spawn(async move {
+                            flow::clone_repo(&dir_for_task, &server, &slug, &token)
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let res = task.await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.busy = false;
+                                match res {
+                                    Ok(msg) => {
+                                        view.repo_path = Some(dir);
+                                        view.selected_entry = None;
+                                        view.apply_patch(None, cx);
+                                        view.log_output(msg, false);
+                                        view.refresh(cx);
+                                    }
+                                    Err(err) => {
+                                        view.log_output(format!("Clone failed: {err}"), true);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    });
+                    true
+                })
+        });
+    }
+
+    fn remote_and_token(&self) -> Option<(PathBuf, String, SessionToken)> {
+        let repo = self.repo_path.clone()?;
+        let origin = self.snapshot.origin.clone()?;
+        let token = self.session_token.clone()?;
+        Some((repo, origin, token))
+    }
+
+    fn push(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.pending_recovery {
+            return;
+        }
+        let Some((_, origin, token)) = self.remote_and_token() else {
+            self.log_output("Configure a remote and set FORGE_TOKEN before pushing.".into(), true);
+            cx.notify();
+            return;
+        };
+        self.run_repo_action(
+            format!("Pushing `{}`", self.snapshot.branch),
+            move |repo| flow::push_branch(&repo, &origin, &token),
+            cx,
+        );
+    }
+
+    fn pull(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.pending_recovery {
+            return;
+        }
+        let Some((_, origin, token)) = self.remote_and_token() else {
+            self.log_output("Configure a remote and set FORGE_TOKEN before pulling.".into(), true);
+            cx.notify();
+            return;
+        };
+        self.run_repo_action(
+            format!("Pulling `{}`", self.snapshot.branch),
+            move |repo| flow::pull_branch(&repo, &origin, &token),
+            cx,
+        );
+    }
+
+    fn load_prs(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, origin, token)) = self.remote_and_token() else {
+            return;
+        };
+        self.busy = true;
+        self.status_message = "Loading pull requests…".into();
+        self.is_error = false;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { flow::pr_list(&repo, &origin, &token) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                match res {
+                    Ok(items) => {
+                        view.status_message = format!("Loaded {} pull request(s).", items.len());
+                        view.is_error = false;
+                        view.prs = items;
+                    }
+                    Err(err) => view.log_output(format!("PR list failed: {err}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_pr(&mut self, number: i64, cx: &mut Context<Self>) {
+        let Some((repo, origin, token)) = self.remote_and_token() else {
+            return;
+        };
+        self.selected_entry = None;
+        self.selected_pr = None;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { flow::pr_show(&repo, &origin, number, &token) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(detail) => view.selected_pr = Some(detail),
+                    Err(err) => view.log_output(format!("PR details failed: {err}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_create_pr_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.snapshot.pending_recovery || self.remote_and_token().is_none() {
+            return;
+        }
+        let base_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("main");
+            s.set_value("main", window, cx);
+            s
+        });
+        let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Pull request title…"));
+        let source = self.snapshot.branch.clone();
+        let entity = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let base_input = base_input.clone();
+            let title_input = title_input.clone();
+            let entity = entity.clone();
+            dialog
+                .title(format!("New PR from `{source}`"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_xs().child("Target base branch"))
+                        .child(Input::new(&base_input))
+                        .child(div().text_xs().child("Title"))
+                        .child(Input::new(&title_input)),
+                )
+                .on_ok(move |_, _, cx| {
+                    let base = base_input.read(cx).value().to_string();
+                    let title = title_input.read(cx).value().to_string();
+                    if base.trim().is_empty() || title.trim().is_empty() {
+                        return false;
+                    }
+                    entity.update(cx, |view, cx| {
+                        let Some((repo, origin, token)) = view.remote_and_token() else {
+                            return;
+                        };
+                        view.busy = true;
+                        view.status_message = "Creating pull request…".into();
+                        cx.notify();
+                        let task = cx.background_executor().spawn(async move {
+                            flow::pr_create(&repo, &origin, &base, &title, &token)
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let res = task.await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.busy = false;
+                                match res {
+                                    Ok(pr) => {
+                                        view.log_output(
+                                            format!("Created PR #{}: {}", pr.number, pr.title),
+                                            false,
+                                        );
+                                        view.load_prs(cx);
+                                    }
+                                    Err(err) => {
+                                        view.log_output(format!("PR create failed: {err}"), true);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    });
+                    true
+                })
+        });
+    }
+
+    fn confirm_merge_pr(&mut self, pr: PrDetail, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.snapshot.pending_recovery || pr.status != "open" {
+            return;
+        }
+        let number = pr.number;
+        let desc = format!(
+            "Merge PR #{number} (`{}` → `{}`)? Ensure branch protection requirements are satisfied.",
+            pr.source, pr.target
+        );
+        let entity = cx.entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            dialog
+                .confirm()
+                .title(format!("Merge PR #{number}"))
+                .description(desc.clone())
+                .on_ok(move |_, _, cx| {
+                    entity.update(cx, |view, cx| {
+                        let Some((repo, origin, token)) = view.remote_and_token() else {
+                            return;
+                        };
+                        view.busy = true;
+                        view.status_message = format!("Merging PR #{number}…");
+                        cx.notify();
+                        let task = cx.background_executor().spawn(async move {
+                            flow::pr_merge(&repo, &origin, number, &token)
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let res = task.await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.busy = false;
+                                match res {
+                                    Ok(merged) => {
+                                        view.log_output(
+                                            format!("Merged PR #{} ({}).", merged.number, merged.status),
+                                            false,
+                                        );
+                                        view.selected_pr = None;
+                                        view.load_prs(cx);
+                                    }
+                                    Err(err) => {
+                                        view.log_output(format!("PR merge failed: {err}"), true);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    });
+                    true
+                })
+        });
+    }
+
     fn toggle_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         self.diff_mode = mode;
         self.diff_state.update(cx, |state, cx| {
@@ -441,6 +883,15 @@ impl Workbench {
             format!("↑{} ↓{}", ab.ahead, ab.behind)
         });
 
+        let remote_label = self
+            .snapshot
+            .remote
+            .clone()
+            .unwrap_or_else(|| "+ Remote".into());
+        let has_remote = self.snapshot.remote.is_some() && self.snapshot.origin.is_some();
+        let has_token = self.session_token.is_some();
+        let can_sync = has_remote && has_token && !self.busy && !self.snapshot.pending_recovery;
+
         div()
             .flex()
             .items_center()
@@ -454,7 +905,7 @@ impl Workbench {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .overflow_hidden()
                     .child(
                         div()
@@ -501,12 +952,12 @@ impl Workbench {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .children(self.snapshot.branches.iter().take(4).map(|branch| {
+                    .gap_1p5()
+                    .children(self.snapshot.branches.iter().take(2).map(|branch| {
                         let name = branch.name.clone();
                         let active = branch.current;
                         Button::new(SharedString::from(format!("branch-{name}")))
-                            .small()
+                            .xsmall()
                             .label(if active {
                                 format!("* {name}")
                             } else {
@@ -520,7 +971,7 @@ impl Workbench {
                     }))
                     .child(
                         Button::new("new-branch")
-                            .small()
+                            .xsmall()
                             .label("+ Branch")
                             .disabled(
                                 self.busy
@@ -532,15 +983,60 @@ impl Workbench {
                             })),
                     )
                     .child(
+                        Button::new("remote-btn")
+                            .xsmall()
+                            .label(remote_label)
+                            .disabled(
+                                self.busy
+                                    || self.snapshot.pending_recovery
+                                    || self.repo_path.is_none(),
+                            )
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_remote_dialog(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("pull-btn")
+                            .xsmall()
+                            .label("Pull")
+                            .disabled(!can_sync)
+                            .on_click(cx.listener(|view, _, _, cx| view.pull(cx))),
+                    )
+                    .child(
+                        Button::new("push-btn")
+                            .xsmall()
+                            .label("Push")
+                            .disabled(!can_sync)
+                            .on_click(cx.listener(|view, _, _, cx| view.push(cx))),
+                    )
+                    .child(
+                        Button::new("token-btn")
+                            .xsmall()
+                            .label(if has_token { "Token Set" } else { "Token" })
+                            .when(has_token, |b| b.primary())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_token_dialog(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("clone-btn")
+                            .xsmall()
+                            .label("Clone")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_clone_dialog(window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("open-folder")
-                            .small()
-                            .label("Open Folder")
+                            .xsmall()
+                            .label("Open")
                             .disabled(self.busy)
                             .on_click(cx.listener(|view, _, _, cx| view.open_folder_dialog(cx))),
                     )
                     .child(
                         Button::new("refresh")
-                            .small()
+                            .xsmall()
                             .label("Refresh")
                             .disabled(self.busy || self.repo_path.is_none())
                             .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
@@ -926,7 +1422,7 @@ impl Workbench {
                             .gap_1()
                             .child(
                                 Button::new("tab-changes")
-                                    .small()
+                                    .xsmall()
                                     .label(format!("Changes ({})", self.snapshot.entries.len()))
                                     .when(self.tab == SidebarTab::Changes, |b| b.primary())
                                     .on_click(cx.listener(|view, _, _, cx| {
@@ -936,11 +1432,24 @@ impl Workbench {
                             )
                             .child(
                                 Button::new("tab-history")
-                                    .small()
+                                    .xsmall()
                                     .label(format!("History ({})", self.snapshot.commits.len()))
                                     .when(self.tab == SidebarTab::History, |b| b.primary())
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.tab = SidebarTab::History;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("tab-prs")
+                                    .xsmall()
+                                    .label(format!("PRs ({})", self.prs.len()))
+                                    .when(self.tab == SidebarTab::Prs, |b| b.primary())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.tab = SidebarTab::Prs;
+                                        if view.remote_and_token().is_some() {
+                                            view.load_prs(cx);
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -1110,6 +1619,163 @@ impl Workbench {
                                 )
                             })
                             .into_any_element(),
+                        SidebarTab::Prs => {
+                            let has_remote =
+                                self.snapshot.remote.is_some() && self.snapshot.origin.is_some();
+                            let has_token = self.session_token.is_some();
+                            if !has_remote {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child("Configure a remote repository to manage PRs."),
+                                    )
+                                    .child(
+                                        Button::new("prs-config-remote")
+                                            .small()
+                                            .label("Configure Remote")
+                                            .disabled(
+                                                self.busy
+                                                    || self.snapshot.pending_recovery
+                                                    || self.repo_path.is_none(),
+                                            )
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.open_remote_dialog(window, cx);
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else if !has_token {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child("Set a RAM-only FORGE_TOKEN to load PRs."),
+                                    )
+                                    .child(
+                                        Button::new("prs-set-token")
+                                            .small()
+                                            .primary()
+                                            .label("Set Token")
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.open_token_dialog(window, cx);
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                let selected_num = self.selected_pr.as_ref().map(|p| p.number);
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("pr-refresh")
+                                                    .xsmall()
+                                                    .label("Refresh PRs")
+                                                    .disabled(self.busy)
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.load_prs(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("pr-new")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .label("+ New PR")
+                                                    .disabled(
+                                                        self.busy || self.snapshot.pending_recovery,
+                                                    )
+                                                    .on_click(cx.listener(|view, _, window, cx| {
+                                                        view.open_create_pr_dialog(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .children(self.prs.iter().map(|pr| {
+                                        let num = pr.number;
+                                        let active = selected_num == Some(num);
+                                        let status_color = if pr.status == "merged" {
+                                            rgb(0xbb9af7)
+                                        } else {
+                                            rgb(0x4ec98f)
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("pr-{num}")))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .px_2()
+                                            .py_1p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                accent_color.opacity(0.22)
+                                            } else {
+                                                transparent_black()
+                                            })
+                                            .hover(|s| s.bg(accent_color.opacity(0.10)))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.select_pr(num, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .font_family("Consolas")
+                                                            .text_xs()
+                                                            .text_color(fg_color)
+                                                            .child(format!("#{num}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(status_color)
+                                                            .child(pr.status.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg_color)
+                                                    .truncate()
+                                                    .child(pr.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .child(format!("{} → {}", pr.source, pr.target)),
+                                            )
+                                    }))
+                                    .when(self.prs.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p_2()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .child("No pull requests yet."),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
+                        }
                     }),
             )
             .child(
@@ -1136,7 +1802,150 @@ impl Workbench {
             )
     }
 
+    fn render_pr_detail_pane(&self, pr: &PrDetail, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let can_merge = pr.status == "open" && !self.busy && !self.snapshot.pending_recovery;
+        let pr_clone = pr.clone();
+        let status_color = if pr.status == "merged" {
+            rgb(0xbb9af7)
+        } else {
+            rgb(0x4ec98f)
+        };
+        let protected_note = pr.review.is_some();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.background)
+            .p_5()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("#{}", pr.number)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(pr.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(status_color)
+                                            .child(pr.status.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{} → {}", pr.source, pr.target)),
+                                    ),
+                            ),
+                    )
+                    .when(pr.status == "open", |el| {
+                        el.child(
+                            Button::new("merge-pr-btn")
+                                .primary()
+                                .label("Merge PR")
+                                .disabled(!can_merge)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.confirm_merge_pr(pr_clone.clone(), window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .when_some(pr.merged_head.clone(), |el, head| {
+                el.child(
+                    div()
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Merged head: {head}")),
+                )
+            })
+            .when(protected_note, |el| {
+                el.child(
+                    div()
+                        .p_3()
+                        .rounded_sm()
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child("Branch protection is enabled on this target branch. Approvals and protected merges require an authorized web session in apps/web (PATs cannot approve or merge protected PRs)."),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Changed Paths ({})", pr.changed_paths.len())),
+                    )
+                    .child(
+                        div()
+                            .id("pr-paths-scroll")
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .overflow_y_scroll()
+                            .font_family("Consolas")
+                            .text_xs()
+                            .children(pr.changed_paths.iter().map(|path| {
+                                div()
+                                    .py_0p5()
+                                    .text_color(theme.foreground)
+                                    .child(path.clone())
+                            }))
+                            .when(pr.changed_paths.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .child("No changed path summary returned."),
+                                )
+                            }),
+                    ),
+            )
+    }
+
     fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.tab == SidebarTab::Prs {
+            if let Some(pr) = &self.selected_pr {
+                return self.render_pr_detail_pane(pr, cx).into_any_element();
+            }
+        }
         let theme = cx.theme();
 
         if self.repo_path.is_none() {

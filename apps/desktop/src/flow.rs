@@ -19,6 +19,82 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_STATE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// RAM-only token wrapper. Intentionally does NOT implement Debug or Display so secrets
+/// cannot be formatted into logs, error messages, or UI text by accident.
+#[derive(Clone)]
+pub struct SessionToken {
+    inner: String,
+}
+
+impl SessionToken {
+    pub fn new(raw: String) -> Result<Self> {
+        let trimmed = raw.trim().to_owned();
+        ensure!(!trimmed.is_empty(), "token cannot be empty");
+        ensure!(
+            !trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n'),
+            "token contains invalid control characters"
+        );
+        Ok(Self { inner: trimmed })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.inner
+    }
+
+    pub fn clear(&mut self) {
+        // SAFETY: Writing 0x00 bytes preserves valid UTF-8, and volatile writes prevent
+        // dead-store elimination of the secret wipe in release builds.
+        unsafe {
+            for byte in self.inner.as_bytes_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        self.inner.clear();
+    }
+}
+
+impl Drop for SessionToken {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub fn redact_secret(text: &str, token: Option<&SessionToken>) -> String {
+    match token {
+        Some(tok) if !tok.as_str().is_empty() => text.replace(tok.as_str(), "[REDACTED]"),
+        _ => text.to_owned(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PrSummary {
+    pub number: i64,
+    pub source: String,
+    pub target: String,
+    pub title: String,
+    pub status: String,
+    pub merged_head: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PrListResponse {
+    items: Vec<PrSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PrDetail {
+    pub number: i64,
+    pub source: String,
+    pub target: String,
+    pub title: String,
+    pub status: String,
+    pub merged_head: Option<String>,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub review: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
     StagedAdd,
@@ -152,8 +228,28 @@ pub fn flow_bin() -> PathBuf {
 }
 
 fn run_flow(repo: &Path, args: &[&str]) -> Result<String> {
+    run_flow_inner(Some(repo), args, None)
+}
+
+fn run_flow_authed(repo: Option<&Path>, args: &[&str], token: &SessionToken) -> Result<String> {
+    run_flow_inner(repo, args, Some(token))
+}
+
+fn run_flow_inner(repo: Option<&Path>, args: &[&str], token: Option<&SessionToken>) -> Result<String> {
     let mut cmd = Command::new(flow_bin());
-    cmd.current_dir(repo).args(args);
+    if let Some(dir) = repo {
+        cmd.current_dir(dir);
+    }
+    cmd.args(args);
+    match token {
+        Some(tok) => {
+            cmd.env("FORGE_TOKEN", tok.as_str());
+        }
+        None => {
+            // Do not leak an inherited shell FORGE_TOKEN to local-only commands.
+            cmd.env_remove("FORGE_TOKEN");
+        }
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -163,8 +259,8 @@ fn run_flow(repo: &Path, args: &[&str]) -> Result<String> {
             flow_bin().display()
         )
     })?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = redact_secret(&String::from_utf8_lossy(&output.stdout), token);
+    let stderr = redact_secret(&String::from_utf8_lossy(&output.stderr), token);
     if !output.status.success() {
         let detail = stderr.trim();
         if detail.contains("unexpected argument '--json'") {
@@ -345,6 +441,122 @@ pub fn switch_branch(repo: &Path, branch: &str) -> Result<String> {
 pub fn recover_checkout(repo: &Path) -> Result<String> {
     let out = run_flow(repo, &["recover"])?;
     Ok(out.trim().to_owned())
+}
+
+fn validate_server_url(raw: &str) -> Result<String> {
+    let s = raw.trim().trim_end_matches('/');
+    ensure!(!s.is_empty(), "server URL cannot be empty");
+    let lower = s.to_ascii_lowercase();
+    let loopback = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]");
+    ensure!(
+        lower.starts_with("https://") || loopback,
+        "server URL must use HTTPS (or loopback HTTP for local development)"
+    );
+    ensure!(
+        !s.contains('@') && !s.contains('?') && !s.contains('#') && !s.chars().any(char::is_whitespace),
+        "server URL must be a plain origin without credentials, query, or fragment"
+    );
+    Ok(s.to_owned())
+}
+
+fn validate_repo_slug(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    let parts: Vec<_> = s.split('/').collect();
+    ensure!(
+        parts.len() == 2
+            && parts.iter().all(|p| !p.is_empty()
+                && p.len() <= 64
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))),
+        "repository must be lowercase `owner/name`"
+    );
+    Ok(s.to_owned())
+}
+
+pub fn configure_remote(
+    repo: &Path,
+    server: &str,
+    repository: &str,
+    replace: bool,
+) -> Result<String> {
+    let origin = validate_server_url(server)?;
+    let slug = validate_repo_slug(repository)?;
+    let sub = if replace { "set" } else { "add" };
+    let out = run_flow(repo, &["--server", &origin, "remote", sub, "--", &slug])?;
+    Ok(out.trim().to_owned())
+}
+
+pub fn clone_repo(
+    target_dir: &Path,
+    server: &str,
+    repository: &str,
+    token: &SessionToken,
+) -> Result<String> {
+    let origin = validate_server_url(server)?;
+    let slug = validate_repo_slug(repository)?;
+    let dir_str = target_dir
+        .to_str()
+        .context("target directory path must be valid UTF-8")?;
+    let out = run_flow_authed(None, &["--server", &origin, "clone", "--", &slug, dir_str], token)?;
+    Ok(out.trim().to_owned())
+}
+
+pub fn push_branch(repo: &Path, origin: &str, token: &SessionToken) -> Result<String> {
+    let server = validate_server_url(origin)?;
+    let out = run_flow_authed(Some(repo), &["--server", &server, "push"], token)?;
+    Ok(out.trim().to_owned())
+}
+
+pub fn pull_branch(repo: &Path, origin: &str, token: &SessionToken) -> Result<String> {
+    let server = validate_server_url(origin)?;
+    let out = run_flow_authed(Some(repo), &["--server", &server, "pull"], token)?;
+    Ok(out.trim().to_owned())
+}
+
+pub fn pr_list(repo: &Path, origin: &str, token: &SessionToken) -> Result<Vec<PrSummary>> {
+    let server = validate_server_url(origin)?;
+    let out = run_flow_authed(Some(repo), &["--server", &server, "pr", "list"], token)?;
+    let parsed: PrListResponse =
+        serde_json::from_str(&out).context("failed to parse `flow pr list` JSON")?;
+    Ok(parsed.items)
+}
+
+pub fn pr_show(repo: &Path, origin: &str, number: i64, token: &SessionToken) -> Result<PrDetail> {
+    let server = validate_server_url(origin)?;
+    let num = number.to_string();
+    let out = run_flow_authed(Some(repo), &["--server", &server, "pr", "show", &num], token)?;
+    serde_json::from_str(&out).context("failed to parse `flow pr show` JSON")
+}
+
+pub fn pr_create(
+    repo: &Path,
+    origin: &str,
+    base: &str,
+    title: &str,
+    token: &SessionToken,
+) -> Result<PrSummary> {
+    let server = validate_server_url(origin)?;
+    let base = base.trim();
+    let title = title.trim();
+    validate_branch(base)?;
+    ensure!(!title.is_empty(), "PR title cannot be empty");
+    let base_arg = format!("--base={base}");
+    let title_arg = format!("--title={title}");
+    let out = run_flow_authed(
+        Some(repo),
+        &["--server", &server, "pr", "create", &base_arg, &title_arg],
+        token,
+    )?;
+    serde_json::from_str(&out).context("failed to parse `flow pr create` JSON")
+}
+
+pub fn pr_merge(repo: &Path, origin: &str, number: i64, token: &SessionToken) -> Result<PrSummary> {
+    let server = validate_server_url(origin)?;
+    let num = number.to_string();
+    let out = run_flow_authed(Some(repo), &["--server", &server, "pr", "merge", &num], token)?;
+    serde_json::from_str(&out).context("failed to parse `flow pr merge` JSON")
 }
 
 pub fn reveal_in_file_manager(repo: &Path, rel_path: &str) -> Result<()> {
