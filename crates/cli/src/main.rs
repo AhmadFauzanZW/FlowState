@@ -35,6 +35,17 @@ enum Command {
         path: Option<PathBuf>,
     },
     RepoCreate { name: String },
+    /// Interactively connect this workspace to a FlowState server and remote repository.
+    Connect {
+        /// Repository path (`owner/name`) to link; prompts when omitted.
+        #[arg(short, long)]
+        repo: Option<String>,
+    },
+    /// Rename the linked repository on the server (web session token) and update local remote.
+    Rename {
+        /// New repository name (or `owner/new-name` matching the current owner).
+        name: String,
+    },
     Clone { repository: String, directory: PathBuf },
     Status {
         /// Output machine-readable JSON status (includes untracked files unless --tracked-only is set).
@@ -691,6 +702,103 @@ fn run(args: Args) -> Result<()> {
             Workspace::init(&root, None, None)?;
             println!("Initialized FlowState workspace");
         }
+        Command::Connect { repo } => {
+            let root = env::current_dir()?;
+            let in_workspace = root.ancestors().any(|p| p.join(".forge").is_dir());
+            let mut w = if in_workspace {
+                Workspace::open()?
+            } else {
+                let answer = purge::read_line_prompt(&format!(
+                    "No FlowState workspace found in {}. Initialize here? [Y/n]: ",
+                    root.display()
+                ))?;
+                let trimmed = answer.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() && trimmed != "y" && trimmed != "yes" {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+                Workspace::init(&root, None, None)?
+            };
+
+            let default_origin = w.state.origin.clone().unwrap_or_else(|| args.server.to_string());
+            let server_input = purge::read_line_prompt(&format!("Server URL [{default_origin}]: "))?;
+            let origin_raw = if server_input.trim().is_empty() {
+                default_origin
+            } else {
+                server_input.trim().to_owned()
+            };
+            let origin = Url::parse(&origin_raw)
+                .with_context(|| format!("invalid server URL: {origin_raw}"))?;
+            validate_origin(&origin)?;
+
+            let repo_raw = if let Some(passed) = repo {
+                passed
+            } else {
+                let default_repo = w.state.remote.clone().unwrap_or_default();
+                let prompt = if default_repo.is_empty() {
+                    "Repository (owner/name): ".to_owned()
+                } else {
+                    format!("Repository (owner/name) [{default_repo}]: ")
+                };
+                let entered = purge::read_line_prompt(&prompt)?;
+                if entered.trim().is_empty() {
+                    default_repo
+                } else {
+                    entered.trim().to_owned()
+                }
+            };
+            ensure!(!repo_raw.is_empty(), "repository (owner/name) is required");
+            repo_path(&repo_raw)?;
+
+            let origin_str = origin.to_string();
+            if w.state.remote.as_deref() != Some(repo_raw.as_str())
+                || w.state.origin.as_deref() != Some(origin_str.as_str())
+            {
+                w.state.remote_heads.clear();
+            }
+            w.state.remote = Some(repo_raw.clone());
+            w.state.origin = Some(origin_str.clone());
+            w.save()?;
+            println!("Linked remote {repo_raw} on {origin_str}");
+
+            match env::var("FORGE_TOKEN") {
+                Ok(token) if !token.trim().is_empty() => {
+                    match Api::connect(origin.clone())
+                        .and_then(|api| api.send::<Identity>(Method::GET, "/api/v1/me", None))
+                    {
+                        Ok(id) => println!(
+                            "Verified server connection as {} ({})",
+                            id.user.username, id.user.display_name
+                        ),
+                        Err(err) => println!("Warning: could not verify FORGE_TOKEN against {origin_str}: {err:#}"),
+                    }
+                }
+                _ => {
+                    println!("FORGE_TOKEN is not set in this terminal session (tokens are never saved to disk).");
+                    println!("Set it for this session, then run `flow connect` or `flow push`:");
+                    println!("  PowerShell: $env:FORGE_SERVER = \"{origin_str}\"; $env:FORGE_TOKEN = \"<your-pat>\"");
+                    println!("  Bash/Zsh:   export FORGE_SERVER=\"{origin_str}\" FORGE_TOKEN=\"<your-pat>\"");
+                }
+            }
+
+            let local_author = "0".repeat(32);
+            let mut cursor = w.head().map(str::to_owned);
+            let mut steps = 0usize;
+            while let Some(id) = cursor {
+                if steps >= 1000 { break; }
+                steps += 1;
+                if let Ok(commit) = w.commit(&id) {
+                    if commit.author_id == local_author && commit.username == "local" {
+                        println!("Warning: branch '{}' has commit(s) authored as 'local' before linking a remote; `flow push` will reject them.", w.state.branch);
+                        println!("For an unpushed initial commit: remove .forge/, run `flow connect`, re-add your files, commit, and push.");
+                        break;
+                    }
+                    cursor = commit.parents.first().cloned();
+                } else {
+                    break;
+                }
+            }
+        }
         Command::RepoCreate { name } => {
             let api = Api::connect(args.server)?;
             let response: Value = match api.send(Method::POST, "/api/v1/repos", Some(json!({"name":name}))) {
@@ -1096,6 +1204,39 @@ fn run(args: Args) -> Result<()> {
                     after.branch = name;
                     w.checkout_transaction(recovery::Operation::Switch, after)?;
                 }
+                Command::Rename { name } => {
+                    let current = w.state.remote.clone()
+                        .context("no remote configured; run `flow connect` first or rename in the web UI")?;
+                    repo_path(&current)?;
+                    let (owner, old_name) = current.split_once('/')
+                        .context("invalid configured remote")?;
+                    let new_name = match name.split_once('/') {
+                        Some((given_owner, given_name)) => {
+                            ensure!(given_owner == owner, "cannot change repository owner during rename");
+                            given_name.to_owned()
+                        }
+                        None => name,
+                    };
+                    let new_remote = format!("{owner}/{new_name}");
+                    repo_path(&new_remote)?;
+                    ensure!(new_name != old_name, "new repository name is unchanged");
+
+                    let api = w.api(args.server)?;
+                    let endpoint = format!("/api/v1/repos/{owner}/{old_name}/rename");
+                    match api.send::<Value>(Method::POST, &endpoint, Some(json!({"name": new_name}))) {
+                        Ok(_) => {
+                            w.state.remote = Some(new_remote.clone());
+                            w.save()?;
+                            println!("Renamed {current} to {new_remote} on server and local remote");
+                        }
+                        Err(error) if error.to_string().contains("server returned 404 ") || error.to_string().contains("server returned 401 ") => {
+                            return Err(error.context(format!(
+                                "rename was rejected or not found (PATs cannot rename repos; owner web session required); rename it in the web UI under Settings -> General, then run `flow remote set {new_remote}`"
+                            )));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 Command::Remote { command } => {
                     match command {
                         None | Some(RemoteCommand::Show) => match (&w.state.remote, &w.state.origin) {
@@ -1174,7 +1315,7 @@ fn run(args: Args) -> Result<()> {
                     };
                     println!("{}", serde_json::to_string_pretty(&response)?);
                 }
-                Command::Recover | Command::Init { .. } | Command::RepoCreate { .. } | Command::Clone { .. } => unreachable!(),
+                Command::Recover | Command::Init { .. } | Command::Connect { .. } | Command::RepoCreate { .. } | Command::Clone { .. } => unreachable!(),
             }
         }
     }

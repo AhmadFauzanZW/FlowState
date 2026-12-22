@@ -338,6 +338,92 @@ async fn delete_repo(
         "pruned_tokens": pruned_tokens,
     })))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameRepo {
+    name: String,
+}
+async fn rename_repo(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((owner, name)): Path<(String, String)>,
+    Json(body): Json<RenameRepo>,
+) -> Result<impl IntoResponse> {
+    let actor = require_owner_session(&app.db, &headers, &owner).await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM repositories WHERE owner=$1 AND name=$2)"
+    ).bind(&owner).bind(&name).fetch_one(&app.db).await?;
+    if !exists { return Err(MISSING); }
+    if !slug(&body.name) || body.name == name { return Err(BAD); }
+    let old_repo = format!("{owner}/{name}");
+    let new_repo = format!("{owner}/{}", body.name);
+
+    let _sync = app.sync_jobs.try_acquire().map_err(|_| busy())?;
+    let mut tx = lock_repo(&app, &owner, &name).await?;
+    let locked_actor = require_owner_session(&mut *tx, &headers, &owner).await?;
+    if locked_actor != actor { return Err(MISSING); }
+
+    // Zero-migration atomic copy-and-swap across non-cascading FKs in 0001..0005.
+    // Unique violation on (owner, new_name) maps to 409 Conflict via From<sqlx::Error>.
+    sqlx::query("INSERT INTO repositories(owner,name) VALUES($1,$2)")
+        .bind(&owner).bind(&body.name).execute(&mut *tx).await?;
+    sqlx::query("UPDATE objects SET name=$3 WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+
+    sqlx::query(
+        "INSERT INTO refs(owner,name,branch,head)
+         SELECT owner,$3,branch,head FROM refs WHERE owner=$1 AND name=$2"
+    ).bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+    sqlx::query("UPDATE branch_rules SET name=$3 WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM refs WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?;
+
+    sqlx::query(
+        "INSERT INTO pull_requests(owner,name,number,source,target,title,merged_head,creator)
+         SELECT owner,$3,number,source,target,title,merged_head,creator
+         FROM pull_requests WHERE owner=$1 AND name=$2"
+    ).bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+    sqlx::query("UPDATE pr_approvals SET name=$3 WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM pull_requests WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?;
+
+    sqlx::query("UPDATE repo_collaborators SET name=$3 WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+    sqlx::query("UPDATE branch_rule_events SET name=$3 WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+
+    let updated_tokens = sqlx::query(
+        "UPDATE personal_tokens
+         SET repositories = (
+             SELECT array_agg(DISTINCT r ORDER BY r)
+             FROM unnest(array_replace(repositories, $1, $2)) AS r
+         )
+         WHERE $1 = ANY(repositories)"
+    ).bind(&old_repo).bind(&new_repo).execute(&mut *tx).await?.rows_affected();
+
+    let deleted_old = sqlx::query("DELETE FROM repositories WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?.rows_affected();
+    if deleted_old == 0 { return Err(MISSING); }
+    tx.commit().await?;
+
+    eprintln!("{}", json!({
+        "event": "repo_renamed",
+        "actor": actor,
+        "old_repo": old_repo,
+        "new_repo": new_repo,
+        "updated_tokens": updated_tokens,
+    }));
+
+    Ok(Json(json!({
+        "owner": owner,
+        "old_name": name,
+        "name": body.name,
+        "default_branch": "main",
+        "updated_tokens": updated_tokens,
+    })))
+}
 async fn list_repos(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
     let Grant { username, pat } = grant(&app, &headers).await?;
     if pat.as_ref().is_some_and(|restrictions| !restrictions.allows_scope(false)) { return Err(DENIED); }
@@ -548,6 +634,7 @@ fn app_router(app: App) -> Router {
         .layer(axum::middleware::map_response(setup_no_store));
     let delete_repo_route = Router::new()
         .route("/api/v1/repos/{owner}/{name}/delete",post(delete_repo))
+        .route("/api/v1/repos/{owner}/{name}/rename",post(rename_repo))
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::map_response(setup_no_store));
     Router::new()

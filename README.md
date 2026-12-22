@@ -100,7 +100,9 @@ Command grammar (examples, not executed):
 
 ```text
 flow init [PATH]
+flow connect [--repo OWNER/NAME]
 flow repo-create NAME
+flow rename NEW_NAME
 flow clone OWNER/REPO DIRECTORY
 flow remote [show | add OWNER/REPO | set OWNER/REPO]
 flow status [-u|--untracked] [--tracked-only] [--json]
@@ -122,6 +124,8 @@ flow pr merge NUMBER
 ```
 
 Create a branch with `branch NAME`, then `switch NAME`; there is no `switch -c`. `init [PATH]` creates the directory if missing and refuses to re-initialize an existing workspace. `clone` accepts an existing directory without overwriting conflicting local files. To attach an already-initialized workspace to an existing remote repo created in the web UI, run `flow remote add OWNER/REPO` **before** committing so commits stamp your server identity from `/api/v1/me` (commits authored locally before linking a remote carry `local` identity and are rejected by push). `flow remote set OWNER/REPO` replaces the remote/origin and clears cached `remote_heads` when either changes.
+
+`connect` interactively initializes (if needed), validates and links your server URL + `owner/name` remote in `.forge/state.json`, verifies `FORGE_TOKEN` live via `/api/v1/me` when set (tokens are never saved to disk), and warns if `HEAD` contains `local`-authored commits that `push` will reject. `rename` renames the repository on the server (requires owner web session token) and updates the local remote; after renaming on the website under `Settings -> General`, run `flow remote set OWNER/NEW_NAME` on other clones.
 
 `status` shows tracked changes only (`staged`, `deleted`, `modified`) without scanning untracked files, keeping it fast when FlowState runs beside Git to track selected files (for example docs, changelogs, or `.env`). Pass `-u` / `--untracked` to include untracked files, or run `flow tracked` (alias `ls-files`) to list all files currently tracked (`HEAD` plus staged changes). `status --json` still includes `untracked` and `ignored_count` by default for desktop compatibility; pass `--tracked-only` to skip the walk in JSON mode.
 
