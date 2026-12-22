@@ -103,7 +103,8 @@ flow init [PATH]
 flow repo-create NAME
 flow clone OWNER/REPO DIRECTORY
 flow remote [show | add OWNER/REPO | set OWNER/REPO]
-flow status
+flow status [-u|--untracked] [--tracked-only] [--json]
+flow tracked
 flow add [-f|--force] PATH [PATH ...]
 flow ignore [list | add PATTERN ... | remove PATTERN ... | check PATH]
 flow purge PATH
@@ -121,6 +122,8 @@ flow pr merge NUMBER
 ```
 
 Create a branch with `branch NAME`, then `switch NAME`; there is no `switch -c`. `init [PATH]` creates the directory if missing and refuses to re-initialize an existing workspace. `clone` accepts an existing directory without overwriting conflicting local files. To attach an already-initialized workspace to an existing remote repo created in the web UI, run `flow remote add OWNER/REPO` **before** committing so commits stamp your server identity from `/api/v1/me` (commits authored locally before linking a remote carry `local` identity and are rejected by push). `flow remote set OWNER/REPO` replaces the remote/origin and clears cached `remote_heads` when either changes.
+
+`status` shows tracked changes only (`staged`, `deleted`, `modified`) without scanning untracked files, keeping it fast when FlowState runs beside Git to track selected files (for example docs, changelogs, or `.env`). Pass `-u` / `--untracked` to include untracked files, or run `flow tracked` (alias `ls-files`) to list all files currently tracked (`HEAD` plus staged changes). `status --json` still includes `untracked` and `ignored_count` by default for desktop compatibility; pass `--tracked-only` to skip the walk in JSON mode.
 
 `add` accepts files, directories (`docs`, `docs/`, `.\docs\`), and `.`, walking recursively while skipping `.forge`/`.git` and rejecting symlinks, reparse points, and absolute paths (`/docs/`). It accumulates per-path staging (including tracked-file deletions).
 
