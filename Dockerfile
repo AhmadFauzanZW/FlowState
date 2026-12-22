@@ -2,6 +2,7 @@ FROM rust:1.95-bookworm AS api-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
+COPY scripts/install.ps1 scripts/install.sh ./scripts/
 RUN cargo build --release --locked -p forge-server
 
 FROM node:24-bookworm-slim AS web-build

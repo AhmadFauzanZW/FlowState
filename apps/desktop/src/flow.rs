@@ -227,6 +227,23 @@ pub fn flow_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("flow"))
 }
 
+/// Non-mutating check to verify `flow` CLI is callable on this machine.
+pub fn probe_flow_cli() -> Option<String> {
+    let bin = flow_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--help")
+        .env_remove("FORGE_TOKEN")
+        .env_remove("FORGE_SESSION");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
+    if out.status.success() {
+        Some(bin.display().to_string())
+    } else {
+        None
+    }
+}
+
 fn run_flow(repo: &Path, args: &[&str]) -> Result<String> {
     run_flow_inner(Some(repo), args, None)
 }

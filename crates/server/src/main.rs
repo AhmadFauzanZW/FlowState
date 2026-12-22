@@ -21,6 +21,7 @@ use subtle::ConstantTimeEq;
 mod account_invites;
 mod branch_protection;
 mod purge;
+mod releases;
 mod repo_collaborators;
 #[cfg(test)]
 mod invite_tests;
@@ -34,6 +35,8 @@ struct App {
     db: PgPool,
     password_jobs: Arc<Semaphore>,
     sync_jobs: Arc<Semaphore>,
+    release_downloads: Arc<Semaphore>,
+    releases_dir: Option<std::path::PathBuf>,
     bootstrap_hash: Option<[u8; 32]>,
 }
 
@@ -160,7 +163,15 @@ fn bootstrap_config(value: std::result::Result<String, std::env::VarError>)
 
 async fn prepare_app(db: PgPool, bootstrap_hash: Option<[u8; 32]>)
     -> std::result::Result<App, &'static str> {
-    let app = App { db, bootstrap_hash, password_jobs: Arc::new(Semaphore::new(4)), sync_jobs: Arc::new(Semaphore::new(4)) };
+    let releases_dir = releases::parse_releases_dir(std::env::var("FORGE_RELEASES_DIR"))?;
+    let app = App {
+        db,
+        bootstrap_hash,
+        password_jobs: Arc::new(Semaphore::new(4)),
+        sync_jobs: Arc::new(Semaphore::new(4)),
+        release_downloads: Arc::new(Semaphore::new(4)),
+        releases_dir,
+    };
     let (has_accounts, has_admin): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM accounts), EXISTS(SELECT 1 FROM accounts WHERE is_installation_admin)"
     ).fetch_one(&app.db).await.map_err(|_| "setup state check failed")?;
@@ -637,12 +648,18 @@ fn app_router(app: App) -> Router {
         .route("/api/v1/repos/{owner}/{name}/rename",post(rename_repo))
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::map_response(setup_no_store));
+    let releases_routes = Router::new()
+        .route("/api/v1/releases",get(releases::list_latest))
+        .route("/api/v1/releases/scripts/{name}",get(releases::download_installer))
+        .route("/api/v1/releases/{version}/{asset}",get(releases::download_asset))
+        .layer(axum::middleware::map_response(releases::security_headers));
     Router::new()
         .merge(invites)
         .merge(collaborators)
         .merge(protection)
         .merge(purge_route)
         .merge(delete_repo_route)
+        .merge(releases_routes)
         .route("/api/v1/setup/status",get(setup_status))
         .route("/api/v1/setup",post(setup).layer(axum::middleware::map_response(setup_no_store)))
         .route("/api/v1/tokens",get(list_tokens).post(create_token))

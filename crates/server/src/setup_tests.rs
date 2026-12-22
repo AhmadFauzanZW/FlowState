@@ -96,6 +96,8 @@ fn test_app(db: PgPool, operator_secret: &str) -> Router {
         db,
         password_jobs: Arc::new(Semaphore::new(4)),
         sync_jobs: Arc::new(Semaphore::new(4)),
+        release_downloads: Arc::new(Semaphore::new(4)),
+        releases_dir: None,
         bootstrap_hash: bootstrap_digest(operator_secret),
     })
 }
@@ -324,6 +326,8 @@ async fn unauthorized_setup_precedes_password_work_and_validation_is_preserved()
         bootstrap_hash: bootstrap_digest(&key),
         password_jobs: Arc::new(Semaphore::new(0)),
         sync_jobs: Arc::new(Semaphore::new(4)),
+        release_downloads: Arc::new(Semaphore::new(4)),
+        releases_dir: None,
     };
     let router = app_router(app);
     response_json(

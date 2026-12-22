@@ -1,0 +1,156 @@
+name: Release Bundles
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_os: windows
+            target_arch: x86_64
+            cli_bin: flow.exe
+            gui_bin: flowstate-desktop.exe
+            cli_asset: flow-windows-x86_64.exe
+            gui_asset: flowstate-desktop-windows-x86_64.exe
+          - os: ubuntu-24.04
+            target_os: linux
+            target_arch: x86_64
+            cli_bin: flow
+            gui_bin: flowstate-desktop
+            cli_asset: flow-linux-x86_64
+            gui_asset: flowstate-desktop-linux-x86_64
+          - os: macos-14
+            target_os: macos
+            target_arch: aarch64
+            cli_bin: flow
+            gui_bin: flowstate-desktop
+            cli_asset: flow-macos-aarch64
+            gui_asset: flowstate-desktop-macos-aarch64
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux desktop system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libfontconfig1-dev libfreetype6-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libssl-dev
+
+      - name: Build flow CLI (release)
+        run: cargo build --release --locked -p flowstate-cli
+
+      - name: Build flowstate-desktop GUI (release)
+        run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+
+      - name: Stage artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_asset }}"
+          cp "apps/desktop/target/release/${{ matrix.gui_bin }}" "dist/${{ matrix.gui_asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target_os }}-${{ matrix.target_arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: incoming
+
+      - name: Assemble latest/ bundle and SHA-256 manifest.json
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p bundle/latest
+          find incoming -type f -exec cp {} bundle/latest/ \;
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib, re
+          version = (os.environ.get("INPUT_VERSION") or os.environ["REF_NAME"]).strip()
+          if not version.startswith("v"):
+              version = f"v{version}"
+          if not re.fullmatch(r"v[a-z0-9][a-z0-9._-]{0,30}", version) or ".." in version:
+              raise SystemExit(f"Invalid release version: {version}")
+          latest_dir = pathlib.Path("bundle/latest")
+          expected = {
+              "flow-windows-x86_64.exe": ("windows", "x86_64", "cli"),
+              "flowstate-desktop-windows-x86_64.exe": ("windows", "x86_64", "desktop"),
+              "flow-linux-x86_64": ("linux", "x86_64", "cli"),
+              "flowstate-desktop-linux-x86_64": ("linux", "x86_64", "desktop"),
+              "flow-macos-aarch64": ("macos", "aarch64", "cli"),
+              "flowstate-desktop-macos-aarch64": ("macos", "aarch64", "desktop"),
+          }
+          assets = []
+          found = set()
+          for p in sorted(latest_dir.iterdir()):
+              if not p.is_file():
+                  continue
+              name = p.name
+              if name not in expected or name in found:
+                  raise SystemExit(f"Unexpected or duplicate asset name: {name}")
+              found.add(name)
+              os_name, arch, comp = expected[name]
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              assets.append({
+                  "name": name,
+                  "os": os_name,
+                  "arch": arch,
+                  "component": comp,
+                  "size": p.stat().st_size,
+                  "sha256": digest,
+              })
+          if found != set(expected):
+              raise SystemExit(f"Missing expected assets: {sorted(set(expected) - found)}")
+          manifest = {
+              "version": version,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "assets": assets,
+          }
+          (latest_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Upload release bundle for VPS FORGE_RELEASES_DIR
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowstate-release-bundle
+          path: bundle/
+          if-no-files-found: error
+
+      # Deploy to VPS (manual, human-authorized):
+      #   1. Download flowstate-release-bundle artifact from this workflow run.
+      #   2. Copy bundle/latest/* into <FORGE_RELEASES_DIR>/latest.new/
+      #   3. Verify SHA-256 checksums, then atomically swap latest.new -> latest.
+      #   4. Ensure forge-server (uid 1001) has read-only access to FORGE_RELEASES_DIR.

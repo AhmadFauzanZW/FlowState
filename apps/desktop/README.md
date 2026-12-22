@@ -40,6 +40,11 @@ cargo run -- C:\path\to\workspace
 
 ## Capabilities
 
+### Design System & Onboarding
+- **Termix Dark+ theme (`src/theme.rs`):** aligned with `apps/web` design tokens (`#282c34` canvas, `#21252b` sidebar/rail, `#2f343d` surface, `#3d414b` hairlines, `#cd9bff` accent, `#61afef` focus ring, `#a8cd8d` positive, `#f0a0a6` negative), meeting WCAG AA+ contrast across text/surface pairings.
+- **Navigation rail & inline icons (`src/icons.rs`):** 48px persistent rail with the `FlowStateMark` emblem, Changes/History/PRs/Guide views, live count badges, Output Log toggle, and RAM-token status indicator.
+- **Interactive Onboarding Hub:** shown automatically when no workspace is open (and always accessible via the Guide rail icon) with a live 4-step checklist (`flow` CLI probe, RAM token, open/clone workspace, link remote) and copyable terminal snippets.
+
 ### Local Workbench (Phases 0–2)
 - **Selective staging tree:** directory-first `Tree` with tri-state `Checkbox` (all / some / none staged per folder), live filter input, and **Tree / Flat** view toggle.
 - **Right-click context menu (`Shift+F10` supported):** Stage, Unstage, Discard Changes (two-step safety: staged files require Unstage before Discard; tracked unstaged paths show a confirmation dialog; untracked files are never deleted; disabled items explain why), Add to `.flowignore`, Reveal in File Manager, and Copy Relative Path.

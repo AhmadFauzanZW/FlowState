@@ -137,6 +137,7 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
       <section id="docs-web" aria-labelledby="docs-web-title">
         <h2 id="docs-web-title">Fitur web</h2>
         <ul>
+          <li>Buka menu <em>Unduhan</em> (ikon unduh di bilah kiri) untuk memasang CLI <code>flow</code> dan <strong>FlowState Desktop</strong> memakai perintah satu baris (Windows PowerShell, Linux dan macOS) atau unduhan biner langsung dengan verifikasi SHA-256. Semua biner dan skrip hanya dilayani untuk sesi web aktif.</li>
           <li>Pilih repo, lalu branch, untuk menjelajah folder dan membaca file teks dengan pewarnaan sintaks.</li>
           <li><em>Salin isi</em> dan <em>Unduh teks</em> tersedia untuk file teks yang dapat dipratinjau.</li>
           <li><em>Clone repo</em> menyalin perintah <code>flow clone</code> untuk repo yang sedang dibuka. Repo kosong menampilkan panduan <em>Mulai cepat</em> beserta perintah salin-tempel seperti GitHub.</li>
