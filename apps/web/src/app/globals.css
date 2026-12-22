@@ -375,6 +375,16 @@ code, pre { font-family: var(--mono); }
 .browser-empty > svg { color: var(--muted); width: 24px; height: 24px; }
 .browser-empty h2 { margin: 12px 0 6px; font-size: 13px; }
 .browser-empty p { color: var(--muted); font-size: 10px; }
+.quick-setup { grid-column: 1 / -1; display: grid; gap: 16px; padding: 22px; background: var(--canvas); align-content: start; }
+.quick-setup-head { display: flex; align-items: flex-start; gap: 12px; }
+.quick-setup-head > svg { flex: none; width: 20px; height: 20px; color: var(--accent); margin-top: 2px; }
+.quick-setup-head h2 { margin: 0 0 6px; font-size: 15px; }
+.quick-setup-head p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.7; }
+.quick-setup-blocks { display: grid; gap: 12px; max-width: 780px; }
+.quick-setup-card { border: 1px solid var(--line); border-radius: 2px; background: var(--sidebar); padding: 12px 14px; display: grid; gap: 8px; }
+.quick-setup-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.quick-setup-card-head h3 { margin: 0; font-size: 11px; color: var(--ink); }
+.quick-setup-card pre { margin: 0; padding: 10px 12px; background: var(--canvas); border: 1px solid var(--line); border-radius: 2px; overflow-x: auto; font: 11px/1.7 var(--mono); color: var(--ink-soft); }
 .browser-message { padding: 16px; margin: 0; font-size: 11px; color: var(--ink-soft); overflow-wrap: anywhere; }
 .browser-error { background: #342a30; color: var(--negative); }
 .preview-placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 32px 18px; }

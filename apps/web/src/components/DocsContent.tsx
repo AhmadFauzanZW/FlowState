@@ -16,7 +16,7 @@ const sections = [
 
 const commands: [string, string][] = [
   ["flow init [PATH]", "Membuat workspace lokal baru (membuat folder bila belum ada)."],
-  ["flow connect [--repo OWNER/NAME]", "Wizard interaktif untuk menginisialisasi (bila perlu), menghubungkan URL server & repo ke .forge/state.json, memverifikasi FORGE_TOKEN bila sudah diatur, dan memperingatkan commit lokal sebelum remote."],
+  ["flow connect [--repo OWNER/NAME]", "Wizard interaktif untuk menginisialisasi (bila perlu), menghubungkan URL server & repo ke .forge/state.json, memverifikasi FORGE_TOKEN bila sudah diatur, dan memberi tahu bila ada commit lokal sebelum remote."],
   ["flow rename NAMA_BARU", "Mengubah nama repo di server (memerlukan session token pemilik, bukan PAT) dan memperbarui remote lokal."],
   ["flow clone OWNER/REPO FOLDER", "Mengambil branch main dari server ke folder baru atau folder yang sudah ada (menolak menimpa file yang berbeda)."],
   ["flow remote [show | add | set] OWNER/REPO", "Melihat atau menghubungkan workspace lokal ke repo server. Hubungkan sebelum commit agar identitas penulis berasal dari server."],
@@ -32,7 +32,7 @@ const commands: [string, string][] = [
   ["flow branch", "Menampilkan daftar branch lokal; tanda * menunjukkan branch aktif."],
   ["flow branch NAMA", "Membuat branch lokal baru dari commit saat ini tanpa berpindah."],
   ["flow switch NAMA", "Berpindah ke branch lokal yang sudah ada."],
-  ["flow push", "Mengirim branch aktif ke server. Branch yang belum ada di server akan dibuat; push pertamanya mengirim seluruh riwayat branch."],
+  ["flow push", "Mengirim branch aktif ke server. Commit yang telanjur dibuat secara lokal sebelum terhubung remote otomatis diberi ulang identitas akun Anda dari server sebelum di-push."],
   ["flow pull", "Mengambil commit baru branch aktif dari server. Hanya berhasil jika lokal tidak punya commit yang belum di-push."],
   ["flow recover", "Melanjutkan checkout yang terputus hingga selesai."],
 ];
@@ -139,7 +139,7 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
         <ul>
           <li>Pilih repo, lalu branch, untuk menjelajah folder dan membaca file teks dengan pewarnaan sintaks.</li>
           <li><em>Salin isi</em> dan <em>Unduh teks</em> tersedia untuk file teks yang dapat dipratinjau.</li>
-          <li><em>Clone repo</em> menyalin perintah <code>flow clone</code> untuk repo yang sedang dibuka.</li>
+          <li><em>Clone repo</em> menyalin perintah <code>flow clone</code> untuk repo yang sedang dibuka. Repo kosong menampilkan panduan <em>Mulai cepat</em> beserta perintah salin-tempel seperti GitHub.</li>
           <li>Khusus pemilik repo: buka <em>Settings → General</em> untuk mengubah nama repositori (token CLI aktif ikut diperbarui; di clone lokal jalankan <code>flow remote set OWNER/NAMA_BARU</code>).</li>
           <li>Khusus pemilik repo: buka <em>Settings → Danger zone</em> untuk menghapus repositori secara permanen dengan konfirmasi exact <code>OWNER/REPO</code> dan password akun. Token CLI yang hanya menunjuk repo tersebut dicabut otomatis.</li>
           <li>Unduh ZIP repo serta unduh file biner atau file besar belum tersedia.</li>
@@ -171,8 +171,8 @@ export default function DocsContent({ headingId = "docs-title" }: Props) {
       <section id="docs-masalah" aria-labelledby="docs-masalah-title">
         <h2 id="docs-masalah-title">Pemecahan masalah</h2>
         <dl className="docs-faq">
-          <dt><code>cannot push commits authored locally before linking a remote</code></dt>
-          <dd>Commit dibuat sebelum workspace terhubung ke server, sehingga tercatat sebagai penulis <code>local</code>. Untuk commit awal yang belum pernah di-push, hapus folder <code>.forge</code> (file kerja Anda tidak tersentuh), jalankan <code>flow connect --repo OWNER/REPO</code>, lalu <code>flow add</code>, <code>flow commit</code>, dan <code>flow push</code> ulang.</dd>
+          <dt><code>cannot verify FORGE_TOKEN to re-author local commits</code> atau <code>401 Unauthorized</code></dt>
+          <dd>Token di variabel <code>FORGE_TOKEN</code> tidak valid, kedaluwarsa, dicabut, atau dibuat untuk server/repo berbeda. Buat token Write baru di halaman <em>Akses</em> lalu atur ulang <code>FORGE_TOKEN</code> di terminal. Commit lokal yang belum pernah di-push tetap aman dan akan otomatis diberi ulang identitas akun saat <code>flow push</code> berhasil.</dd>
           <dt><code>server does not match clone origin</code></dt>
           <dd>Workspace dibuat lewat <code>flow init</code> tanpa remote, atau alamat <code>FORGE_SERVER</code> berbeda. Hubungkan dengan <code>flow connect --repo OWNER/REPO</code> atau <code>flow remote set OWNER/REPO</code> sebelum commit dan push.</dd>
           <dt><code>path is ignored by .flowignore</code></dt>
