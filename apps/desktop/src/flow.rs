@@ -1,9 +1,9 @@
 use anyhow::{bail, ensure, Context, Result};
-use forge_core::{valid_id, validate_path, Commit, Object, ObjectRecord, Tree, MAX_BLOB};
+use forge_core::{valid_id, validate_branch, validate_path, Commit, Object, ObjectRecord, Tree, MAX_BLOB};
 use serde::Deserialize;
-use similar::{ChangeTag, TextDiff};
+use similar::TextDiff;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -19,22 +19,63 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_STATE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FileStatus {
-    Staged,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    StagedAdd,
+    StagedModify,
+    StagedDelete,
     Modified,
     Deleted,
+    Untracked,
+}
+
+impl ChangeKind {
+    pub fn is_staged(self) -> bool {
+        matches!(self, Self::StagedAdd | Self::StagedModify | Self::StagedDelete)
+    }
+
+    pub fn is_tracked_unstaged(self) -> bool {
+        matches!(self, Self::Modified | Self::Deleted)
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::StagedAdd => "S+",
+            Self::StagedModify => "SM",
+            Self::StagedDelete => "SD",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+            Self::Untracked => "U",
+        }
+    }
+
+    pub fn mode_label(self) -> &'static str {
+        match self {
+            Self::StagedAdd => "New (Staged)",
+            Self::StagedModify => "HEAD → Staged",
+            Self::StagedDelete => "HEAD → Staged Delete",
+            Self::Modified => "HEAD → Worktree",
+            Self::Deleted => "HEAD → Deleted",
+            Self::Untracked => "Untracked (New File)",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusEntry {
-    pub status: FileStatus,
+    pub kind: ChangeKind,
     pub path: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct CommitEntry {
+    pub id: String,
     pub short_id: String,
+    pub parents: Vec<String>,
+    pub author_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub timestamp: i64,
     pub message: String,
 }
 
@@ -44,40 +85,56 @@ pub struct BranchEntry {
     pub current: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AheadBehind {
+    pub ahead: usize,
+    pub behind: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RepoSnapshot {
     pub branch: String,
+    pub head: Option<String>,
+    pub remote: Option<String>,
+    pub origin: Option<String>,
+    pub remote_head: Option<String>,
+    pub ahead_behind: Option<AheadBehind>,
     pub pending_recovery: bool,
     pub entries: Vec<StatusEntry>,
+    pub ignored_count: usize,
     pub branches: Vec<BranchEntry>,
     pub commits: Vec<CommitEntry>,
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DiffLineKind {
-    Hunk,
-    Context,
-    Added,
-    Removed,
-}
-
 #[derive(Clone, Debug)]
-pub struct DiffLine {
-    pub kind: DiffLineKind,
-    pub old_no: Option<usize>,
-    pub new_no: Option<usize>,
-    pub text: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct FileDiff {
+pub struct LoadedPatch {
     pub path: String,
     pub mode_label: String,
+    pub patch: Option<String>,
     pub additions: usize,
     pub deletions: usize,
     pub note: Option<String>,
-    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Deserialize)]
+struct RawStatusJson {
+    branch: String,
+    head: Option<String>,
+    remote: Option<String>,
+    origin: Option<String>,
+    remote_head: Option<String>,
+    staged: Vec<RawStagedItem>,
+    modified: Vec<String>,
+    deleted: Vec<String>,
+    untracked: Vec<String>,
+    ignored_count: usize,
+}
+
+#[derive(Deserialize)]
+struct RawStagedItem {
+    path: String,
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -88,7 +145,7 @@ struct RawState {
     staged: BTreeMap<String, Option<String>>,
 }
 
-fn flow_bin() -> PathBuf {
+pub fn flow_bin() -> PathBuf {
     env::var_os("FORGE_FLOW_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("flow"))
@@ -100,13 +157,22 @@ fn run_flow(repo: &Path, args: &[&str]) -> Result<String> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("failed to run `{}` (is `flow` on PATH?)", flow_bin().display()))?;
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed to run `{}` (is `flow` on PATH or FORGE_FLOW_BIN set?)",
+            flow_bin().display()
+        )
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         let detail = stderr.trim();
+        if detail.contains("unexpected argument '--json'") {
+            bail!(
+                "`{}` does not support Phase 1 `--json` flags yet. Rebuild/install `flow` from main or set FORGE_FLOW_BIN.",
+                flow_bin().display()
+            );
+        }
         if detail.is_empty() {
             bail!("flow {} exited with {}", args.join(" "), output.status);
         }
@@ -123,8 +189,7 @@ pub fn has_forge_dir(repo: &Path) -> bool {
 }
 
 pub fn pending_recovery(repo: &Path) -> bool {
-    let path = repo.join(".forge").join("checkout.json");
-    fs::symlink_metadata(path).is_ok()
+    fs::symlink_metadata(repo.join(".forge").join("checkout.json")).is_ok()
 }
 
 pub fn load_snapshot(repo: &Path) -> RepoSnapshot {
@@ -151,41 +216,109 @@ pub fn load_snapshot(repo: &Path) -> RepoSnapshot {
     }
 
     let mut snap = RepoSnapshot::default();
-    match run_flow(repo, &["status"]) {
-        Ok(out) => {
-            let (branch, entries) = parse_status(&out);
-            snap.branch = branch;
-            snap.entries = entries;
-        }
+    match run_flow(repo, &["status", "--json"]) {
+        Ok(out) => match serde_json::from_str::<RawStatusJson>(&out) {
+            Ok(parsed) => {
+                snap.branch = parsed.branch;
+                snap.head = parsed.head;
+                snap.remote = parsed.remote;
+                snap.origin = parsed.origin;
+                snap.remote_head = parsed.remote_head;
+                snap.ignored_count = parsed.ignored_count;
+
+                let mut entries = Vec::new();
+                for s in parsed.staged {
+                    let kind = match s.kind.as_str() {
+                        "add" => ChangeKind::StagedAdd,
+                        "delete" => ChangeKind::StagedDelete,
+                        _ => ChangeKind::StagedModify,
+                    };
+                    entries.push(StatusEntry { kind, path: s.path });
+                }
+                for path in parsed.modified {
+                    entries.push(StatusEntry {
+                        kind: ChangeKind::Modified,
+                        path,
+                    });
+                }
+                for path in parsed.deleted {
+                    entries.push(StatusEntry {
+                        kind: ChangeKind::Deleted,
+                        path,
+                    });
+                }
+                for path in parsed.untracked {
+                    entries.push(StatusEntry {
+                        kind: ChangeKind::Untracked,
+                        path,
+                    });
+                }
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+                snap.entries = entries;
+            }
+            Err(err) => {
+                snap.error = Some(format!("Failed to parse `flow status --json`: {err}"));
+                return snap;
+            }
+        },
         Err(err) => {
             snap.error = Some(err.to_string());
             return snap;
         }
     }
 
-    match run_flow(repo, &["branch"]) {
-        Ok(out) => snap.branches = parse_branches(&out),
-        Err(err) => snap.error = Some(err.to_string()),
+    if let Ok(out) = run_flow(repo, &["branch"]) {
+        snap.branches = parse_branches(&out);
     }
 
-    match run_flow(repo, &["log"]) {
-        Ok(out) => snap.commits = parse_log(&out),
+    match run_flow(repo, &["log", "--json"]) {
+        Ok(out) => match serde_json::from_str::<Vec<CommitEntry>>(&out) {
+            Ok(commits) => snap.commits = commits,
+            Err(err) => snap.error = Some(format!("Failed to parse `flow log --json`: {err}")),
+        },
         Err(err) => {
-            // Fresh repo with no commits may still succeed with empty output; preserve any error only if empty didn't happen.
-            let msg = err.to_string();
-            if snap.error.is_none() && !msg.contains("no commits") {
-                snap.error = Some(msg);
+            if snap.error.is_none() {
+                snap.error = Some(err.to_string());
             }
         }
+    }
+
+    if let (Some(local), Some(remote)) = (snap.head.as_deref(), snap.remote_head.as_deref()) {
+        snap.ahead_behind = compute_ahead_behind(repo, local, remote).ok();
     }
 
     snap
 }
 
-pub fn stage_path(repo: &Path, rel_path: &str) -> Result<()> {
+pub fn stage_path(repo: &Path, rel_path: &str) -> Result<String> {
     validate_path(rel_path)?;
     run_flow(repo, &["add", "--", rel_path])?;
-    Ok(())
+    Ok(format!("Staged `{rel_path}`."))
+}
+
+pub fn unstage_path(repo: &Path, rel_path: &str) -> Result<String> {
+    validate_path(rel_path)?;
+    let out = run_flow(repo, &["unstage", "--", rel_path])?;
+    let count = out.lines().filter(|l| l.starts_with("unstaged ")).count();
+    Ok(format!("Unstaged `{rel_path}` ({count} file(s))."))
+}
+
+pub fn discard_path(repo: &Path, rel_path: &str) -> Result<String> {
+    validate_path(rel_path)?;
+    let out = run_flow(repo, &["discard", "--", rel_path])?;
+    let count = out.lines().filter(|l| l.starts_with("discarded ")).count();
+    Ok(format!("Discarded `{rel_path}` ({count} file(s) restored to HEAD)."))
+}
+
+pub fn ignore_add(repo: &Path, rel_path: &str, is_dir: bool) -> Result<String> {
+    validate_path(rel_path)?;
+    let pattern = if is_dir {
+        format!("{}/", rel_path.trim_end_matches('/'))
+    } else {
+        rel_path.to_owned()
+    };
+    let out = run_flow(repo, &["ignore", "add", "--", &pattern])?;
+    Ok(out.trim().to_owned())
 }
 
 pub fn commit_staged(repo: &Path, message: &str) -> Result<String> {
@@ -195,10 +328,18 @@ pub fn commit_staged(repo: &Path, message: &str) -> Result<String> {
     Ok(out.trim().to_owned())
 }
 
-pub fn switch_branch(repo: &Path, branch: &str) -> Result<()> {
-    forge_core::validate_branch(branch)?;
+pub fn create_branch(repo: &Path, branch: &str) -> Result<String> {
+    let name = branch.trim();
+    validate_branch(name)?;
+    run_flow(repo, &["branch", name])?;
+    run_flow(repo, &["switch", name])?;
+    Ok(format!("Created and switched to `{name}`."))
+}
+
+pub fn switch_branch(repo: &Path, branch: &str) -> Result<String> {
+    validate_branch(branch)?;
     run_flow(repo, &["switch", branch])?;
-    Ok(())
+    Ok(format!("Switched to `{branch}`."))
 }
 
 pub fn recover_checkout(repo: &Path) -> Result<String> {
@@ -206,31 +347,62 @@ pub fn recover_checkout(repo: &Path) -> Result<String> {
     Ok(out.trim().to_owned())
 }
 
-fn parse_status(output: &str) -> (String, Vec<StatusEntry>) {
-    let mut branch = String::new();
-    let mut entries = Vec::new();
-    for line in output.lines() {
-        let line = line.trim_end();
-        if let Some(rest) = line.strip_prefix("On branch ") {
-            branch = rest.to_owned();
-        } else if let Some(rest) = line.strip_prefix("staged ") {
-            entries.push(StatusEntry {
-                status: FileStatus::Staged,
-                path: rest.to_owned(),
-            });
-        } else if let Some(rest) = line.strip_prefix("modified ") {
-            entries.push(StatusEntry {
-                status: FileStatus::Modified,
-                path: rest.to_owned(),
-            });
-        } else if let Some(rest) = line.strip_prefix("deleted ") {
-            entries.push(StatusEntry {
-                status: FileStatus::Deleted,
-                path: rest.to_owned(),
-            });
-        }
+pub fn reveal_in_file_manager(repo: &Path, rel_path: &str) -> Result<()> {
+    validate_path(rel_path)?;
+    let mut full = repo.to_path_buf();
+    for part in rel_path.split('/') {
+        full.push(part);
     }
-    (branch, entries)
+    #[cfg(windows)]
+    {
+        if full.is_file() {
+            Command::new("explorer.exe")
+                .arg(format!("/select,{}", full.display()))
+                .spawn()?;
+        } else {
+            let target = if full.exists() { &full } else { full.parent().unwrap_or(repo) };
+            Command::new("explorer.exe").arg(target).spawn()?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if full.is_file() {
+            cmd.arg("-R").arg(&full);
+        } else {
+            cmd.arg(if full.exists() { &full } else { repo });
+        }
+        cmd.spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if full.is_dir() { &full } else { full.parent().unwrap_or(repo) };
+        Command::new("xdg-open").arg(target).spawn()?;
+        return Ok(());
+    }
+}
+
+pub fn format_timestamp(nanos: i64) -> String {
+    if nanos <= 0 {
+        return "—".into();
+    }
+    let secs = (nanos / 1_000_000_000) as u64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(secs);
+    let diff = now.saturating_sub(secs);
+    if diff < 60 {
+        format!("{diff}s ago")
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
 }
 
 fn parse_branches(output: &str) -> Vec<BranchEntry> {
@@ -244,32 +416,13 @@ fn parse_branches(output: &str) -> Vec<BranchEntry> {
                 })
             } else if let Some(rest) = line.strip_prefix("  ") {
                 let name = rest.trim();
-                if name.is_empty() {
-                    None
-                } else {
-                    Some(BranchEntry {
-                        name: name.to_owned(),
-                        current: false,
-                    })
-                }
+                (!name.is_empty()).then(|| BranchEntry {
+                    name: name.to_owned(),
+                    current: false,
+                })
             } else {
                 None
             }
-        })
-        .collect()
-}
-
-fn parse_log(output: &str) -> Vec<CommitEntry> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let (short_id, raw_msg) = line.split_once(' ')?;
-            let message = serde_json::from_str::<String>(raw_msg)
-                .unwrap_or_else(|_| raw_msg.trim_matches('"').to_owned());
-            Some(CommitEntry {
-                short_id: short_id.to_owned(),
-                message,
-            })
         })
         .collect()
 }
@@ -293,15 +446,10 @@ fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         limit,
         path.display()
     );
-
     let file = fs::File::open(path)?;
     let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
     file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
-    ensure!(
-        buf.len() as u64 <= limit,
-        "file grew past read limit: {}",
-        path.display()
-    );
+    ensure!(buf.len() as u64 <= limit, "file grew past read limit");
     Ok(buf)
 }
 
@@ -320,14 +468,18 @@ fn read_object(repo: &Path, id: &str) -> Result<Object> {
     record.decode()
 }
 
+fn read_commit(repo: &Path, id: &str) -> Result<Commit> {
+    match read_object(repo, id)? {
+        Object::Commit(c) => Ok(c),
+        _ => bail!("object {id} is not a commit"),
+    }
+}
+
 fn read_head_tree(repo: &Path, state: &RawState) -> Result<Tree> {
     let Some(Some(commit_id)) = state.heads.get(&state.branch) else {
         return Ok(BTreeMap::new());
     };
-    let commit: Commit = match read_object(repo, commit_id)? {
-        Object::Commit(c) => c,
-        _ => bail!("head object {commit_id} is not a commit"),
-    };
+    let commit = read_commit(repo, commit_id)?;
     match read_object(repo, &commit.tree)? {
         Object::Tree(t) => Ok(t),
         _ => bail!("tree object {} is not a tree", commit.tree),
@@ -353,6 +505,29 @@ fn read_worktree_blob(repo: &Path, rel_path: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn ancestors(repo: &Path, start: &str) -> Result<HashSet<String>> {
+    let mut stack = vec![start.to_owned()];
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if seen.insert(id.clone()) {
+            ensure!(seen.len() <= 2_000, "commit walk limit exceeded");
+            stack.extend(read_commit(repo, &id)?.parents);
+        }
+    }
+    Ok(seen)
+}
+
+fn compute_ahead_behind(repo: &Path, local: &str, remote: &str) -> Result<AheadBehind> {
+    if local == remote {
+        return Ok(AheadBehind { ahead: 0, behind: 0 });
+    }
+    let local_anc = ancestors(repo, local)?;
+    let remote_anc = ancestors(repo, remote)?;
+    let ahead = local_anc.difference(&remote_anc).count();
+    let behind = remote_anc.difference(&local_anc).count();
+    Ok(AheadBehind { ahead, behind })
+}
+
 fn decode_utf8_text(bytes: &[u8]) -> Option<&str> {
     if bytes.contains(&0) {
         return None;
@@ -360,32 +535,26 @@ fn decode_utf8_text(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-/// Read-only unified diff computed from `.forge/objects/*` and the working tree.
+/// Builds a standard unified git-style patch string for `gpui_component::diff::DiffFile::parse`.
 /// Never modifies workspace state, locks, or objects.
-pub fn diff_for_entry(repo: &Path, entry: &StatusEntry) -> Result<FileDiff> {
+pub fn load_patch_for_entry(repo: &Path, entry: &StatusEntry) -> Result<LoadedPatch> {
     validate_path(&entry.path)?;
     let state = read_state(repo)?;
     let head_tree = read_head_tree(repo, &state)?;
 
-    let old_bytes = match head_tree.get(&entry.path) {
-        Some(id) => Some(read_blob_bytes(repo, id)?),
-        None => None,
+    let old_bytes = match (entry.kind, head_tree.get(&entry.path)) {
+        (ChangeKind::Untracked | ChangeKind::StagedAdd, _) => None,
+        (_, Some(id)) => Some(read_blob_bytes(repo, id)?),
+        (_, None) => None,
     };
 
-    let (mode_label, new_bytes) = match entry.status {
-        FileStatus::Staged => match state.staged.get(&entry.path) {
-            Some(Some(id)) => ("HEAD → Staged".to_owned(), Some(read_blob_bytes(repo, id)?)),
-            Some(None) => ("HEAD → Staged Delete".to_owned(), None),
-            None => (
-                "HEAD → Worktree".to_owned(),
-                read_worktree_blob(repo, &entry.path)?,
-            ),
+    let new_bytes = match entry.kind {
+        ChangeKind::StagedAdd | ChangeKind::StagedModify => match state.staged.get(&entry.path) {
+            Some(Some(id)) => Some(read_blob_bytes(repo, id)?),
+            _ => None,
         },
-        FileStatus::Modified => (
-            "HEAD → Worktree".to_owned(),
-            read_worktree_blob(repo, &entry.path)?,
-        ),
-        FileStatus::Deleted => ("HEAD → Deleted".to_owned(), None),
+        ChangeKind::StagedDelete | ChangeKind::Deleted => None,
+        ChangeKind::Modified | ChangeKind::Untracked => read_worktree_blob(repo, &entry.path)?,
     };
 
     let old_raw = old_bytes.as_deref().unwrap_or(&[]);
@@ -393,9 +562,10 @@ pub fn diff_for_entry(repo: &Path, entry: &StatusEntry) -> Result<FileDiff> {
 
     let (Some(old_text), Some(new_text)) = (decode_utf8_text(old_raw), decode_utf8_text(new_raw))
     else {
-        return Ok(FileDiff {
+        return Ok(LoadedPatch {
             path: entry.path.clone(),
-            mode_label,
+            mode_label: entry.kind.mode_label().into(),
+            patch: None,
             additions: 0,
             deletions: 0,
             note: Some(format!(
@@ -403,74 +573,70 @@ pub fn diff_for_entry(repo: &Path, entry: &StatusEntry) -> Result<FileDiff> {
                 old_raw.len(),
                 new_raw.len()
             )),
-            lines: Vec::new(),
         });
     };
 
     let diff = TextDiff::from_lines(old_text, new_text);
-    let mut lines = Vec::new();
     let mut additions = 0usize;
     let mut deletions = 0usize;
-
-    for group in diff.grouped_ops(3) {
-        if let (Some(first), Some(last)) = (group.first(), group.last()) {
-            let old_start = first.old_range().start + 1;
-            let old_len = last.old_range().end - first.old_range().start;
-            let new_start = first.new_range().start + 1;
-            let new_len = last.new_range().end - first.new_range().start;
-            lines.push(DiffLine {
-                kind: DiffLineKind::Hunk,
-                old_no: None,
-                new_no: None,
-                text: format!("@@ -{old_start},{old_len} +{new_start},{new_len} @@"),
-            });
-        }
-
-        for op in group {
-            for change in diff.iter_changes(&op) {
-                let text = change.value().trim_end_matches(['\r', '\n']).to_owned();
-                match change.tag() {
-                    ChangeTag::Equal => lines.push(DiffLine {
-                        kind: DiffLineKind::Context,
-                        old_no: change.old_index().map(|i| i + 1),
-                        new_no: change.new_index().map(|i| i + 1),
-                        text,
-                    }),
-                    ChangeTag::Insert => {
-                        additions += 1;
-                        lines.push(DiffLine {
-                            kind: DiffLineKind::Added,
-                            old_no: None,
-                            new_no: change.new_index().map(|i| i + 1),
-                            text,
-                        });
-                    }
-                    ChangeTag::Delete => {
-                        deletions += 1;
-                        lines.push(DiffLine {
-                            kind: DiffLineKind::Removed,
-                            old_no: change.old_index().map(|i| i + 1),
-                            new_no: None,
-                            text,
-                        });
-                    }
-                }
-            }
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => additions += 1,
+            similar::ChangeTag::Delete => deletions += 1,
+            similar::ChangeTag::Equal => {}
         }
     }
 
-    let note = if lines.is_empty() {
-        Some("No line differences.".into())
+    let old_header = if old_bytes.is_none() {
+        "/dev/null".to_owned()
     } else {
-        None
+        format!("a/{}", entry.path)
+    };
+    let new_header = if new_bytes.is_none() {
+        "/dev/null".to_owned()
+    } else {
+        format!("b/{}", entry.path)
     };
 
-    Ok(FileDiff {
+    let mut body = diff
+        .unified_diff()
+        .context_radius(3)
+        .header(&old_header, &new_header)
+        .to_string();
+
+    if body.is_empty() {
+        return Ok(LoadedPatch {
+            path: entry.path.clone(),
+            mode_label: entry.kind.mode_label().into(),
+            patch: None,
+            additions: 0,
+            deletions: 0,
+            note: Some(if new_raw.is_empty() && old_raw.is_empty() {
+                "Empty file.".into()
+            } else {
+                "No line differences.".into()
+            }),
+        });
+    }
+
+    let mut patch = format!("diff --git a/{} b/{}\n", entry.path, entry.path);
+    if old_bytes.is_none() {
+        patch.push_str("new file mode 100644\n");
+    } else if new_bytes.is_none() {
+        patch.push_str("deleted file mode 100644\n");
+    }
+    patch.push_str(&body);
+    if !patch.ends_with('\n') {
+        patch.push('\n');
+    }
+    body.clear();
+
+    Ok(LoadedPatch {
         path: entry.path.clone(),
-        mode_label,
+        mode_label: entry.kind.mode_label().into(),
+        patch: Some(patch),
         additions,
         deletions,
-        note,
-        lines,
+        note: None,
     })
 }

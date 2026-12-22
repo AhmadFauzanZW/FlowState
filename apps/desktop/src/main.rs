@@ -1,14 +1,21 @@
 mod flow;
+mod tree_model;
 
-use flow::{DiffLineKind, FileDiff, FileStatus, RepoSnapshot, StatusEntry};
+use flow::{ChangeKind, LoadedPatch, RepoSnapshot, StatusEntry};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
-    input::{Input, InputState},
+    checkbox::Checkbox,
+    diff::{Diff, DiffFile, DiffMode, DiffState},
+    input::{Input, InputEvent, InputState},
+    list::ListItem,
+    menu::PopupMenuItem,
     resizable::{h_resizable, resizable_panel},
-    ActiveTheme, Disableable, Root, Sizable,
+    tree::{tree, TreeState},
+    ActiveTheme, Disableable, Root, Sizable, WindowExt,
 };
-use std::{env, path::PathBuf};
+use std::{collections::HashMap, env, path::PathBuf, rc::Rc};
+use tree_model::{build_tree, CheckState, NodeMeta};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -16,33 +23,67 @@ enum SidebarTab {
     History,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangesView {
+    Tree,
+    Flat,
+}
+
 struct Workbench {
     repo_path: Option<PathBuf>,
     snapshot: RepoSnapshot,
     selected_entry: Option<StatusEntry>,
-    active_diff: Option<FileDiff>,
+    active_patch: Option<LoadedPatch>,
+    diff_state: Entity<DiffState>,
+    diff_mode: DiffMode,
+    tree_state: Entity<TreeState>,
+    node_meta: HashMap<String, NodeMeta>,
     tab: SidebarTab,
+    changes_view: ChangesView,
+    show_output: bool,
+    output_log: Vec<String>,
     busy: bool,
     status_message: String,
     is_error: bool,
+    filter_input: Entity<InputState>,
     commit_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Workbench {
     fn new(initial_repo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
         let commit_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message…"));
+        let diff_state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
+        let tree_state = cx.new(|cx| TreeState::new(cx));
+
+        let filter_sub = cx.subscribe(&filter_input, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.rebuild_tree(cx);
+                cx.notify();
+            }
+        });
 
         let mut this = Self {
             repo_path: initial_repo,
             snapshot: RepoSnapshot::default(),
             selected_entry: None,
-            active_diff: None,
+            active_patch: None,
+            diff_state,
+            diff_mode: DiffMode::Unified,
+            tree_state,
+            node_meta: HashMap::new(),
             tab: SidebarTab::Changes,
+            changes_view: ChangesView::Tree,
+            show_output: false,
+            output_log: Vec::new(),
             busy: false,
             status_message: "Ready.".into(),
             is_error: false,
+            filter_input,
             commit_input,
+            _subscriptions: vec![filter_sub],
         };
 
         if this.repo_path.is_some() {
@@ -51,9 +92,36 @@ impl Workbench {
         this
     }
 
-    fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.status_message = msg.into();
+    fn log_output(&mut self, msg: String, is_error: bool) {
+        self.status_message = msg.clone();
         self.is_error = is_error;
+        self.output_log.push(msg);
+        if self.output_log.len() > 200 {
+            self.output_log.remove(0);
+        }
+    }
+
+    fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
+        let filter = self.filter_input.read(cx).value().to_string();
+        let (items, meta) = build_tree(&self.snapshot.entries, &filter);
+        self.node_meta = meta;
+        self.tree_state.update(cx, |state, cx| {
+            state.set_items(items, cx);
+        });
+    }
+
+    fn apply_patch(&mut self, loaded: Option<LoadedPatch>, cx: &mut Context<Self>) {
+        let files = loaded
+            .as_ref()
+            .and_then(|p| p.patch.as_deref())
+            .and_then(|raw| DiffFile::parse(raw).ok())
+            .unwrap_or_default();
+        let mode = self.diff_mode;
+        self.diff_state.update(cx, |state, cx| {
+            state.set_mode(mode, cx);
+            state.set_files(files, cx);
+        });
+        self.active_patch = loaded;
     }
 
     fn open_folder_dialog(&mut self, cx: &mut Context<Self>) {
@@ -74,7 +142,7 @@ impl Workbench {
                 let _ = this.update(cx, |view, cx| {
                     view.repo_path = Some(folder);
                     view.selected_entry = None;
-                    view.active_diff = None;
+                    view.apply_patch(None, cx);
                     view.refresh(cx);
                 });
             }
@@ -87,7 +155,8 @@ impl Workbench {
             return;
         };
         self.busy = true;
-        self.set_notice("Refreshing workspace…", false);
+        self.status_message = "Refreshing workspace…".into();
+        self.is_error = false;
         cx.notify();
 
         let prev_selected = self.selected_entry.clone();
@@ -97,39 +166,40 @@ impl Workbench {
                 .and_then(|prev| {
                     snap.entries
                         .iter()
-                        .find(|e| e.path == prev.path && e.status == prev.status)
+                        .find(|e| e.path == prev.path && e.kind == prev.kind)
                         .or_else(|| snap.entries.iter().find(|e| e.path == prev.path))
                         .cloned()
                 })
                 .or_else(|| snap.entries.first().cloned());
 
-            let diff = match (&next_selected, snap.pending_recovery) {
-                (Some(entry), false) => flow::diff_for_entry(&repo, entry).ok(),
+            let patch = match (&next_selected, snap.pending_recovery) {
+                (Some(entry), false) => flow::load_patch_for_entry(&repo, entry).ok(),
                 _ => None,
             };
-            (snap, next_selected, diff)
+            (snap, next_selected, patch)
         });
 
         cx.spawn(async move |this, cx| {
-            let (snap, next_selected, diff) = task.await;
+            let (snap, next_selected, patch) = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
                 if let Some(err) = snap.error.clone() {
-                    view.set_notice(err, true);
+                    view.log_output(err, true);
                 } else {
-                    view.set_notice(
-                        format!(
-                            "Branch `{}` — {} change(s), {} commit(s).",
-                            snap.branch,
-                            snap.entries.len(),
-                            snap.commits.len()
-                        ),
-                        false,
+                    let msg = format!(
+                        "`{}` — {} change(s), {} commit(s), {} ignored.",
+                        snap.branch,
+                        snap.entries.len(),
+                        snap.commits.len(),
+                        snap.ignored_count
                     );
+                    view.status_message = msg;
+                    view.is_error = false;
                 }
                 view.snapshot = snap;
                 view.selected_entry = next_selected;
-                view.active_diff = diff;
+                view.rebuild_tree(cx);
+                view.apply_patch(patch, cx);
                 cx.notify();
             });
         })
@@ -141,19 +211,19 @@ impl Workbench {
             return;
         };
         self.selected_entry = Some(entry.clone());
-        self.active_diff = None;
+        self.apply_patch(None, cx);
         cx.notify();
 
         let task = cx
             .background_executor()
-            .spawn(async move { flow::diff_for_entry(&repo, &entry) });
+            .spawn(async move { flow::load_patch_for_entry(&repo, &entry) });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 match result {
-                    Ok(diff) => view.active_diff = Some(diff),
-                    Err(err) => view.set_notice(format!("Diff error: {err}"), true),
+                    Ok(loaded) => view.apply_patch(Some(loaded), cx),
+                    Err(err) => view.log_output(format!("Diff error: {err}"), true),
                 }
                 cx.notify();
             });
@@ -161,39 +231,131 @@ impl Workbench {
         .detach();
     }
 
-    fn stage_entry(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.busy || self.snapshot.pending_recovery {
+    fn run_repo_action<F>(&mut self, label: String, action: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+    {
+        if self.busy {
             return;
         }
         let Some(repo) = self.repo_path.clone() else {
             return;
         };
         self.busy = true;
-        self.set_notice(format!("Staging `{path}`…"), false);
+        self.status_message = format!("{label}…");
+        self.is_error = false;
         cx.notify();
 
-        let path_for_task = path.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { flow::stage_path(&repo, &path_for_task) });
+        let task = cx.background_executor().spawn(async move { action(repo) });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
                 match result {
-                    Ok(()) => {
-                        view.set_notice(format!("Staged `{path}`."), false);
+                    Ok(msg) => {
+                        view.log_output(msg, false);
                         view.refresh(cx);
                     }
                     Err(err) => {
-                        view.set_notice(format!("Stage failed: {err}"), true);
+                        view.log_output(format!("{label} failed: {err}"), true);
                         cx.notify();
                     }
                 }
             });
         })
         .detach();
+    }
+
+    fn stage_path(&mut self, rel: String, cx: &mut Context<Self>) {
+        if self.snapshot.pending_recovery {
+            return;
+        }
+        let label = format!("Staging `{rel}`");
+        self.run_repo_action(label, move |repo| flow::stage_path(&repo, &rel), cx);
+    }
+
+    fn unstage_path(&mut self, rel: String, cx: &mut Context<Self>) {
+        if self.snapshot.pending_recovery {
+            return;
+        }
+        let label = format!("Unstaging `{rel}`");
+        self.run_repo_action(label, move |repo| flow::unstage_path(&repo, &rel), cx);
+    }
+
+    fn confirm_discard(&mut self, meta: NodeMeta, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.pending_recovery || !meta.can_discard() {
+            return;
+        }
+        let rel = meta.rel_path.clone();
+        let desc = if meta.is_dir {
+            format!(
+                "Restore tracked files under `{rel}/` back to HEAD? Unstaged local edits inside this folder will be lost. Untracked files are untouched."
+            )
+        } else {
+            format!(
+                "Restore `{rel}` back to HEAD? Local edits to this file will be lost."
+            )
+        };
+        let entity = cx.entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let rel = rel.clone();
+            dialog
+                .confirm()
+                .title("Discard Changes")
+                .description(desc.clone())
+                .on_ok(move |_, _, cx| {
+                    let rel = rel.clone();
+                    entity.update(cx, |view, cx| {
+                        let label = format!("Discarding `{rel}`");
+                        view.run_repo_action(
+                            label,
+                            move |repo| flow::discard_path(&repo, &rel),
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    fn open_new_branch_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.snapshot.pending_recovery || self.repo_path.is_none() {
+            return;
+        }
+        let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("feat/my-branch"));
+        let entity = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let branch_input = branch_input.clone();
+            let entity = entity.clone();
+            dialog
+                .title("Create Branch")
+                .child(Input::new(&branch_input))
+                .on_ok(move |_, _, cx| {
+                    let name = branch_input.read(cx).value().to_string();
+                    if name.trim().is_empty() {
+                        return false;
+                    }
+                    entity.update(cx, |view, cx| {
+                        let label = format!("Creating branch `{}`", name.trim());
+                        view.run_repo_action(
+                            label,
+                            move |repo| flow::create_branch(&repo, &name),
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    fn ignore_add_path(&mut self, rel: String, is_dir: bool, cx: &mut Context<Self>) {
+        if self.snapshot.pending_recovery {
+            return;
+        }
+        let label = format!("Adding `{rel}` to .flowignore");
+        self.run_repo_action(label, move |repo| flow::ignore_add(&repo, &rel, is_dir), cx);
     }
 
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -205,19 +367,18 @@ impl Workbench {
         };
         let message = self.commit_input.read(cx).value().to_string();
         if message.trim().is_empty() {
-            self.set_notice("Enter a commit message first.", true);
+            self.log_output("Enter a commit message first.".into(), true);
             cx.notify();
             return;
         }
-
         self.busy = true;
-        self.set_notice("Committing staged changes…", false);
+        self.status_message = "Committing staged changes…".into();
+        self.is_error = false;
         cx.notify();
 
         let task = cx
             .background_executor()
             .spawn(async move { flow::commit_staged(&repo, &message) });
-
         let commit_input = self.commit_input.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -226,11 +387,11 @@ impl Workbench {
                 match result {
                     Ok(summary) => {
                         commit_input.update(cx, |state, cx| state.set_value("", window, cx));
-                        view.set_notice(summary, false);
+                        view.log_output(summary, false);
                         view.refresh(cx);
                     }
                     Err(err) => {
-                        view.set_notice(format!("Commit failed: {err}"), true);
+                        view.log_output(format!("Commit failed: {err}"), true);
                         cx.notify();
                     }
                 }
@@ -240,72 +401,27 @@ impl Workbench {
     }
 
     fn switch_branch(&mut self, branch: String, cx: &mut Context<Self>) {
-        if self.busy || self.snapshot.pending_recovery || branch == self.snapshot.branch {
+        if self.snapshot.pending_recovery || branch == self.snapshot.branch {
             return;
         }
-        let Some(repo) = self.repo_path.clone() else {
-            return;
-        };
-        self.busy = true;
-        self.set_notice(format!("Switching to `{branch}`…"), false);
-        cx.notify();
-
-        let branch_for_task = branch.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { flow::switch_branch(&repo, &branch_for_task) });
-
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |view, cx| {
-                view.busy = false;
-                match result {
-                    Ok(()) => {
-                        view.set_notice(format!("Switched to `{branch}`."), false);
-                        view.refresh(cx);
-                    }
-                    Err(err) => {
-                        view.set_notice(format!("Switch failed: {err}"), true);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
+        let label = format!("Switching to `{branch}`");
+        self.run_repo_action(label, move |repo| flow::switch_branch(&repo, &branch), cx);
     }
 
     fn recover(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let Some(repo) = self.repo_path.clone() else {
-            return;
-        };
-        self.busy = true;
-        self.set_notice("Running `flow recover`…", false);
+        self.run_repo_action(
+            "Running `flow recover`".into(),
+            |repo| flow::recover_checkout(&repo),
+            cx,
+        );
+    }
+
+    fn toggle_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        self.diff_mode = mode;
+        self.diff_state.update(cx, |state, cx| {
+            state.set_mode(mode, cx);
+        });
         cx.notify();
-
-        let task = cx
-            .background_executor()
-            .spawn(async move { flow::recover_checkout(&repo) });
-
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |view, cx| {
-                view.busy = false;
-                match result {
-                    Ok(msg) => {
-                        view.set_notice(msg, false);
-                        view.refresh(cx);
-                    }
-                    Err(err) => {
-                        view.set_notice(format!("Recovery failed: {err}"), true);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -316,12 +432,14 @@ impl Workbench {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "No workspace open".into());
-
         let repo_full = self
             .repo_path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let ab_badge = self.snapshot.ahead_behind.as_ref().map(|ab| {
+            format!("↑{} ↓{}", ab.ahead, ab.behind)
+        });
 
         div()
             .flex()
@@ -337,6 +455,7 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap_3()
+                    .overflow_hidden()
                     .child(
                         div()
                             .px_2()
@@ -360,7 +479,21 @@ impl Workbench {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
+                                .truncate()
                                 .child(repo_full),
+                        )
+                    })
+                    .when_some(ab_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.secondary)
+                                .font_family("Consolas")
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(badge),
                         )
                     }),
             )
@@ -369,23 +502,35 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .when(!self.snapshot.branches.is_empty(), |el| {
-                        el.children(self.snapshot.branches.iter().take(4).map(|branch| {
-                            let name = branch.name.clone();
-                            let active = branch.current;
-                            Button::new(SharedString::from(format!("branch-{name}")))
-                                .small()
-                                .label(if active {
-                                    format!("* {name}")
-                                } else {
-                                    name.clone()
-                                })
-                                .disabled(self.busy || self.snapshot.pending_recovery || active)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.switch_branch(name.clone(), cx);
-                                }))
-                        }))
-                    })
+                    .children(self.snapshot.branches.iter().take(4).map(|branch| {
+                        let name = branch.name.clone();
+                        let active = branch.current;
+                        Button::new(SharedString::from(format!("branch-{name}")))
+                            .small()
+                            .label(if active {
+                                format!("* {name}")
+                            } else {
+                                name.clone()
+                            })
+                            .when(active, |b| b.primary())
+                            .disabled(self.busy || self.snapshot.pending_recovery || active)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.switch_branch(name.clone(), cx);
+                            }))
+                    }))
+                    .child(
+                        Button::new("new-branch")
+                            .small()
+                            .label("+ Branch")
+                            .disabled(
+                                self.busy
+                                    || self.snapshot.pending_recovery
+                                    || self.repo_path.is_none(),
+                            )
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_new_branch_dialog(window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("open-folder")
                             .small()
@@ -428,23 +573,203 @@ impl Workbench {
             )
     }
 
-    fn render_file_section(
+    fn badge_color(kind: ChangeKind) -> Rgba {
+        match kind {
+            ChangeKind::StagedAdd => rgb(0x4ec98f),
+            ChangeKind::StagedModify => rgb(0x73daca),
+            ChangeKind::StagedDelete => rgb(0xf7768e),
+            ChangeKind::Modified => rgb(0xe5b567),
+            ChangeKind::Deleted => rgb(0xe06c75),
+            ChangeKind::Untracked => rgb(0x7aa2f7),
+        }
+    }
+
+    fn render_tree_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let meta_map = Rc::new(self.node_meta.clone());
+        let selected_path = self.selected_entry.as_ref().map(|e| e.path.clone());
+        let disabled = self.busy || self.snapshot.pending_recovery;
+        let entity_for_row = cx.entity();
+        let entity_for_menu = cx.entity();
+        let meta_for_menu = meta_map.clone();
+        let repo_for_menu = self.repo_path.clone();
+
+        tree(&self.tree_state, move |ix, entry, _selected, _, cx| {
+            let id = entry.item().id.as_ref();
+            let Some(meta) = meta_map.get(id).cloned() else {
+                return ListItem::new(ix).child(entry.item().label.clone());
+            };
+            let is_selected = !meta.is_dir
+                && selected_path
+                    .as_deref()
+                    .is_some_and(|p| p == meta.rel_path);
+            let checked = meta.check == CheckState::Checked;
+            let indeterminate = meta.check == CheckState::Indeterminate;
+            let cb_entity = entity_for_row.clone();
+            let cb_meta = meta.clone();
+            let click_entity = entity_for_row.clone();
+            let click_entry = meta.entry.clone();
+            let fg = cx.theme().foreground;
+            let muted = cx.theme().muted_foreground;
+
+            let row_content = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .child(
+                            Checkbox::new(SharedString::from(format!("cb-{id}")))
+                                .checked(checked)
+                                .indeterminate(indeterminate)
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    let meta = cb_meta.clone();
+                                    cb_entity.update(cx, |view, cx| {
+                                        if meta.check == CheckState::Checked {
+                                            view.unstage_path(meta.rel_path, cx);
+                                        } else {
+                                            view.stage_path(meta.rel_path, cx);
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if meta.is_dir { muted } else { fg })
+                                .font_weight(if meta.is_dir {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .truncate()
+                                .child(meta.label.clone()),
+                        ),
+                )
+                .child(match &meta.entry {
+                    Some(e) => div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(Self::badge_color(e.kind))
+                        .child(e.kind.badge())
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{}/{}", meta.staged_count, meta.file_count))
+                        .into_any_element(),
+                });
+
+            ListItem::new(ix)
+                .h(px(26.))
+                .selected(is_selected)
+                .when_some(click_entry, |item, e| {
+                    item.on_click(move |_, _, cx| {
+                        let e = e.clone();
+                        click_entity.update(cx, |view, cx| {
+                            view.select_entry(e, cx);
+                        });
+                    })
+                })
+                .child(row_content)
+        })
+        .context_menu(move |_, entry, menu, _, _| {
+            let Some(meta) = meta_for_menu.get(entry.item().id.as_ref()).cloned() else {
+                return menu;
+            };
+            let can_stage = !disabled && meta.check != CheckState::Checked;
+            let can_unstage = !disabled && meta.check != CheckState::Unchecked;
+            let can_discard = !disabled && meta.can_discard();
+            let discard_label = match meta.discard_disabled_reason() {
+                None if meta.is_dir => "Discard Folder Changes…".to_owned(),
+                None => "Discard Changes…".to_owned(),
+                Some(reason) if meta.is_dir => format!("Discard Folder ({reason})"),
+                Some(reason) => format!("Discard ({reason})"),
+            };
+
+            let s_entity = entity_for_menu.clone();
+            let s_rel = meta.rel_path.clone();
+            let u_entity = entity_for_menu.clone();
+            let u_rel = meta.rel_path.clone();
+            let d_entity = entity_for_menu.clone();
+            let d_meta = meta.clone();
+            let i_entity = entity_for_menu.clone();
+            let i_rel = meta.rel_path.clone();
+            let i_dir = meta.is_dir;
+            let r_repo = repo_for_menu.clone();
+            let r_rel = meta.rel_path.clone();
+            let c_rel = meta.rel_path.clone();
+
+            menu.item(
+                PopupMenuItem::new(if meta.is_dir { "Stage Folder" } else { "Stage" })
+                    .disabled(!can_stage)
+                    .on_click(move |_, _, cx| {
+                        let rel = s_rel.clone();
+                        s_entity.update(cx, |view, cx| view.stage_path(rel, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(if meta.is_dir {
+                    "Unstage Folder"
+                } else {
+                    "Unstage"
+                })
+                .disabled(!can_unstage)
+                .on_click(move |_, _, cx| {
+                    let rel = u_rel.clone();
+                    u_entity.update(cx, |view, cx| view.unstage_path(rel, cx));
+                }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(discard_label)
+                    .disabled(!can_discard)
+                    .on_click(move |_, window, cx| {
+                        let meta = d_meta.clone();
+                        d_entity.update(cx, |view, cx| view.confirm_discard(meta, window, cx));
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Add to .flowignore")
+                    .disabled(disabled)
+                    .on_click(move |_, _, cx| {
+                        let rel = i_rel.clone();
+                        i_entity.update(cx, |view, cx| view.ignore_add_path(rel, i_dir, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Reveal in File Manager")
+                    .disabled(r_repo.is_none())
+                    .on_click(move |_, _, _| {
+                        if let Some(repo) = &r_repo {
+                            let _ = flow::reveal_in_file_manager(repo, &r_rel);
+                        }
+                    }),
+            )
+            .item(PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(c_rel.clone()));
+            }))
+        })
+    }
+
+    fn render_flat_group(
         &self,
         title: &str,
-        status: FileStatus,
-        badge_color: Rgba,
+        items: Vec<StatusEntry>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let items: Vec<_> = self
-            .snapshot
-            .entries
-            .iter()
-            .filter(|e| e.status == status)
-            .cloned()
-            .collect();
-        let count = items.len();
-        let theme = cx.theme();
-        let can_stage = status != FileStatus::Staged && !self.busy && !self.snapshot.pending_recovery;
+        let (muted, fg, accent) = {
+            let t = cx.theme();
+            (t.muted_foreground, t.foreground, t.accent)
+        };
+        let disabled = self.busy || self.snapshot.pending_recovery;
 
         div()
             .flex()
@@ -452,36 +777,39 @@ impl Workbench {
             .gap_1()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
                     .px_2()
-                    .py_1()
+                    .py_0p5()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(format!("{title} ({count})")),
+                    .text_color(muted)
+                    .child(format!("{title} ({})", items.len())),
             )
             .children(items.into_iter().map(|entry| {
                 let is_selected = self
                     .selected_entry
                     .as_ref()
-                    .is_some_and(|s| s.path == entry.path && s.status == entry.status);
-                let select_entry = entry.clone();
-                let stage_path = entry.path.clone();
-                let row_bg = if is_selected {
-                    theme.accent.opacity(0.22)
-                } else {
-                    transparent_black()
-                };
-                let badge = match entry.status {
-                    FileStatus::Staged => "S",
-                    FileStatus::Modified => "M",
-                    FileStatus::Deleted => "D",
+                    .is_some_and(|s| s.path == entry.path && s.kind == entry.kind);
+                let sel_entry = entry.clone();
+                let act_rel = entry.path.clone();
+                let is_staged = entry.kind.is_staged();
+                let can_discard = entry.kind.is_tracked_unstaged();
+                let discard_meta = NodeMeta {
+                    rel_path: entry.path.clone(),
+                    label: entry.path.clone(),
+                    is_dir: false,
+                    check: if is_staged {
+                        CheckState::Checked
+                    } else {
+                        CheckState::Unchecked
+                    },
+                    file_count: 1,
+                    staged_count: usize::from(is_staged),
+                    untracked_count: usize::from(entry.kind == ChangeKind::Untracked),
+                    entry: Some(entry.clone()),
                 };
 
                 div()
-                    .id(SharedString::from(format!("{badge}-{}", entry.path)))
+                    .id(SharedString::from(format!("flat-{}-{}", entry.kind.badge(), entry.path)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -490,10 +818,14 @@ impl Workbench {
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(row_bg)
-                    .hover(|s| s.bg(theme.accent.opacity(0.12)))
+                    .bg(if is_selected {
+                        accent.opacity(0.22)
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(|s| s.bg(accent.opacity(0.12)))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.select_entry(select_entry.clone(), cx);
+                        view.select_entry(sel_entry.clone(), cx);
                     }))
                     .child(
                         div()
@@ -505,47 +837,71 @@ impl Workbench {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(badge_color)
-                                    .child(badge),
+                                    .text_color(Self::badge_color(entry.kind))
+                                    .child(entry.kind.badge()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.foreground)
+                                    .text_color(fg)
                                     .truncate()
                                     .child(entry.path.clone()),
                             ),
                     )
-                    .when(can_stage, |el| {
-                        el.child(
-                            Button::new(SharedString::from(format!("stage-{}", entry.path)))
-                                .xsmall()
-                                .label("Stage")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.stage_entry(stage_path.clone(), cx);
-                                })),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(can_discard && !disabled, |el| {
+                                let m = discard_meta.clone();
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "disc-{}",
+                                        entry.path
+                                    )))
+                                    .xsmall()
+                                    .label("Discard")
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.confirm_discard(m.clone(), window, cx);
+                                    })),
+                                )
+                            })
+                            .when(!disabled, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "tog-{}-{}",
+                                        entry.kind.badge(),
+                                        entry.path
+                                    )))
+                                    .xsmall()
+                                    .label(if is_staged { "Unstage" } else { "Stage" })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if is_staged {
+                                            view.unstage_path(act_rel.clone(), cx);
+                                        } else {
+                                            view.stage_path(act_rel.clone(), cx);
+                                        }
+                                    })),
+                                )
+                            }),
+                    )
             }))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (sidebar_bg, border_color, muted_fg, accent_color, fg_color) = {
-            let theme = cx.theme();
-            (
-                theme.sidebar,
-                theme.border,
-                theme.muted_foreground,
-                theme.accent,
-                theme.foreground,
-            )
+            let t = cx.theme();
+            (t.sidebar, t.border, t.muted_foreground, t.accent, t.foreground)
         };
         let staged_count = self
             .snapshot
             .entries
             .iter()
-            .filter(|e| e.status == FileStatus::Staged)
+            .filter(|e| e.kind.is_staged())
             .count();
+        let filter = self.filter_input.read(cx).value().to_string();
+        let needle = filter.trim().to_ascii_lowercase();
 
         div()
             .flex()
@@ -558,31 +914,63 @@ impl Workbench {
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_1()
                     .p_2()
                     .border_b_1()
                     .border_color(border_color)
                     .child(
-                        Button::new("tab-changes")
-                            .small()
-                            .label(format!("Changes ({})", self.snapshot.entries.len()))
-                            .when(self.tab == SidebarTab::Changes, |b| b.primary())
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.tab = SidebarTab::Changes;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("tab-changes")
+                                    .small()
+                                    .label(format!("Changes ({})", self.snapshot.entries.len()))
+                                    .when(self.tab == SidebarTab::Changes, |b| b.primary())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.tab = SidebarTab::Changes;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("tab-history")
+                                    .small()
+                                    .label(format!("History ({})", self.snapshot.commits.len()))
+                                    .when(self.tab == SidebarTab::History, |b| b.primary())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.tab = SidebarTab::History;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
-                    .child(
-                        Button::new("tab-history")
-                            .small()
-                            .label(format!("History ({})", self.snapshot.commits.len()))
-                            .when(self.tab == SidebarTab::History, |b| b.primary())
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.tab = SidebarTab::History;
-                                cx.notify();
-                            })),
-                    ),
+                    .when(self.tab == SidebarTab::Changes, |el| {
+                        el.child(
+                            Button::new("toggle-view")
+                                .xsmall()
+                                .label(match self.changes_view {
+                                    ChangesView::Tree => "Tree",
+                                    ChangesView::Flat => "Flat",
+                                })
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.changes_view = match view.changes_view {
+                                        ChangesView::Tree => ChangesView::Flat,
+                                        ChangesView::Flat => ChangesView::Tree,
+                                    };
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
+            .when(self.tab == SidebarTab::Changes, |el| {
+                el.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .child(Input::new(&self.filter_input)),
+                )
+            })
             .child(
                 div()
                     .id("sidebar-scroll")
@@ -590,56 +978,107 @@ impl Workbench {
                     .overflow_y_scroll()
                     .p_2()
                     .child(match self.tab {
-                        SidebarTab::Changes => div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(self.render_file_section(
-                                "Staged",
-                                FileStatus::Staged,
-                                rgb(0x4ec98f),
-                                cx,
-                            ))
-                            .child(self.render_file_section(
-                                "Modified",
-                                FileStatus::Modified,
-                                rgb(0xe5b567),
-                                cx,
-                            ))
-                            .child(self.render_file_section(
-                                "Deleted",
-                                FileStatus::Deleted,
-                                rgb(0xe06c75),
-                                cx,
-                            ))
-                            .child(
+                        SidebarTab::Changes => {
+                            if self.snapshot.entries.is_empty() {
                                 div()
-                                    .px_2()
-                                    .pt_2()
+                                    .p_3()
                                     .text_xs()
                                     .text_color(muted_fg)
-                                    .child("Phase 0 spike: untracked files, Unstage, and Discard arrive in Phase 1 CLI additions."),
-                            )
-                            .into_any_element(),
+                                    .child(if self.repo_path.is_none() {
+                                        "No workspace open."
+                                    } else {
+                                        "Working tree clean."
+                                    })
+                                    .into_any_element()
+                            } else {
+                                match self.changes_view {
+                                    ChangesView::Tree => div()
+                                        .size_full()
+                                        .child(self.render_tree_view(cx))
+                                        .into_any_element(),
+                                    ChangesView::Flat => {
+                                        let keep = |e: &&StatusEntry| {
+                                            needle.is_empty()
+                                                || e.path.to_ascii_lowercase().contains(&needle)
+                                        };
+                                        let staged: Vec<_> = self
+                                            .snapshot
+                                            .entries
+                                            .iter()
+                                            .filter(|e| e.kind.is_staged())
+                                            .filter(keep)
+                                            .cloned()
+                                            .collect();
+                                        let changes: Vec<_> = self
+                                            .snapshot
+                                            .entries
+                                            .iter()
+                                            .filter(|e| e.kind.is_tracked_unstaged())
+                                            .filter(keep)
+                                            .cloned()
+                                            .collect();
+                                        let untracked: Vec<_> = self
+                                            .snapshot
+                                            .entries
+                                            .iter()
+                                            .filter(|e| e.kind == ChangeKind::Untracked)
+                                            .filter(keep)
+                                            .cloned()
+                                            .collect();
+
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(self.render_flat_group("Staged", staged, cx))
+                                            .child(self.render_flat_group("Changes", changes, cx))
+                                            .child(self.render_flat_group(
+                                                "Untracked",
+                                                untracked,
+                                                cx,
+                                            ))
+                                            .into_any_element()
+                                    }
+                                }
+                            }
+                        }
                         SidebarTab::History => div()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_1p5()
                             .children(self.snapshot.commits.iter().map(|commit| {
+                                let parent_tag = if commit.parents.len() > 1 {
+                                    format!("merge ({})", commit.parents.len())
+                                } else {
+                                    String::new()
+                                };
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
+                                    .flex_col()
+                                    .gap_0p5()
                                     .px_2()
-                                    .py_1()
+                                    .py_1p5()
                                     .rounded_sm()
                                     .hover(|s| s.bg(accent_color.opacity(0.08)))
                                     .child(
                                         div()
-                                            .font_family("Consolas")
-                                            .text_xs()
-                                            .text_color(rgb(0x7aa2f7))
-                                            .child(commit.short_id.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_xs()
+                                                    .text_color(rgb(0x7aa2f7))
+                                                    .child(commit.short_id.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .child(flow::format_timestamp(commit.timestamp)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -647,6 +1086,18 @@ impl Workbench {
                                             .text_color(fg_color)
                                             .truncate()
                                             .child(commit.message.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child(commit.username.clone())
+                                            .when(!parent_tag.is_empty(), |el| {
+                                                el.child(parent_tag)
+                                            }),
                                     )
                             }))
                             .when(self.snapshot.commits.is_empty(), |el| {
@@ -708,7 +1159,7 @@ impl Workbench {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("Phase 0 GPUI + gpui-component workbench spike"),
+                        .child("GPUI + gpui-component local VCS workbench"),
                 )
                 .child(
                     Button::new("empty-open")
@@ -719,7 +1170,7 @@ impl Workbench {
                 .into_any_element();
         }
 
-        let Some(diff) = &self.active_diff else {
+        let Some(patch) = &self.active_patch else {
             return div()
                 .flex()
                 .size_full()
@@ -729,9 +1180,9 @@ impl Workbench {
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(if self.snapshot.entries.is_empty() {
-                    "Working tree clean (no tracked changes)."
+                    "Working tree clean."
                 } else {
-                    "Select a changed file to view its read-only diff."
+                    "Select a file to inspect its read-only diff."
                 })
                 .into_any_element();
         };
@@ -755,13 +1206,15 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .font_family("Consolas")
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(diff.path.clone()),
+                                    .truncate()
+                                    .child(patch.path.clone()),
                             )
                             .child(
                                 div()
@@ -771,7 +1224,7 @@ impl Workbench {
                                     .bg(theme.secondary)
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(diff.mode_label.clone()),
+                                    .child(patch.mode_label.clone()),
                             ),
                     )
                     .child(
@@ -779,72 +1232,87 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .font_family("Consolas")
-                            .text_xs()
-                            .child(div().text_color(rgb(0x4ec98f)).child(format!("+{}", diff.additions)))
-                            .child(div().text_color(rgb(0xe06c75)).child(format!("-{}", diff.deletions))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("diff-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .overflow_x_scroll()
-                    .font_family("Consolas")
-                    .text_xs()
-                    .child(match &diff.note {
-                        Some(note) => div()
-                            .p_4()
-                            .text_color(theme.muted_foreground)
-                            .child(note.clone())
-                            .into_any_element(),
-                        None => div()
-                            .flex()
-                            .flex_col()
-                            .py_1()
-                            .children(diff.lines.iter().map(|line| {
-                                let (prefix, row_bg, text_color): (&str, Hsla, Hsla) = match line.kind {
-                                    DiffLineKind::Hunk => ("", rgba(0x3b82f624).into(), rgb(0x7aa2f7).into()),
-                                    DiffLineKind::Context => (" ", transparent_black(), theme.foreground),
-                                    DiffLineKind::Added => ("+", rgba(0x22c55e22).into(), rgb(0xb7f5c8).into()),
-                                    DiffLineKind::Removed => ("-", rgba(0xef444422).into(), rgb(0xf8b4b4).into()),
-                                };
-                                let old_s = line
-                                    .old_no
-                                    .map(|n| format!("{n:>4}"))
-                                    .unwrap_or_else(|| "    ".into());
-                                let new_s = line
-                                    .new_no
-                                    .map(|n| format!("{n:>4}"))
-                                    .unwrap_or_else(|| "    ".into());
-
+                            .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .px_3()
-                                    .py_0p5()
-                                    .bg(row_bg)
+                                    .font_family("Consolas")
+                                    .text_xs()
                                     .child(
                                         div()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("{old_s} {new_s}")),
+                                            .text_color(rgb(0x4ec98f))
+                                            .child(format!("+{}", patch.additions)),
                                     )
-                                    .child(div().text_color(text_color).child(format!("{prefix}{}", line.text)))
-                            }))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0xe06c75))
+                                            .child(format!("-{}", patch.deletions)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("mode-unified")
+                                    .xsmall()
+                                    .label("Unified")
+                                    .when(self.diff_mode == DiffMode::Unified, |b| b.primary())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_diff_mode(DiffMode::Unified, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mode-split")
+                                    .xsmall()
+                                    .label("Split")
+                                    .when(self.diff_mode == DiffMode::Split, |b| b.primary())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_diff_mode(DiffMode::Split, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(match &patch.note {
+                        Some(note) => div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(note.clone())
                             .into_any_element(),
+                        None => Diff::new(&self.diff_state).into_any_element(),
                     }),
             )
             .into_any_element()
     }
 
+    fn render_output_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("output-drawer")
+            .h(px(140.))
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .overflow_y_scroll()
+            .p_2()
+            .font_family("Consolas")
+            .text_xs()
+            .children(self.output_log.iter().rev().take(40).map(|line| {
+                div()
+                    .py_0p5()
+                    .text_color(theme.foreground)
+                    .child(line.clone())
+            }))
+    }
+
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let text_color = if self.is_error {
-            rgb(0xf8b4b4)
+        let text_color: Hsla = if self.is_error {
+            rgb(0xf8b4b4).into()
         } else {
-            theme.muted_foreground.into()
+            theme.muted_foreground
         };
 
         div()
@@ -857,11 +1325,35 @@ impl Workbench {
             .border_color(theme.border)
             .bg(theme.title_bar)
             .text_xs()
-            .child(div().text_color(text_color).truncate().child(self.status_message.clone()))
             .child(
                 div()
-                    .text_color(theme.muted_foreground)
-                    .child("Local workbench spike • mutations via `flow` CLI"),
+                    .text_color(text_color)
+                    .truncate()
+                    .child(self.status_message.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::new("toggle-output")
+                            .xsmall()
+                            .label(if self.show_output {
+                                "Hide Log".to_owned()
+                            } else {
+                                format!("Log ({})", self.output_log.len())
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.show_output = !view.show_output;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("mutations via `flow` CLI"),
+                    ),
             )
     }
 }
@@ -883,12 +1375,15 @@ impl Render for Workbench {
                     h_resizable("workbench-split")
                         .child(
                             resizable_panel()
-                                .size(px(320.))
+                                .size(px(340.))
                                 .child(self.render_sidebar(cx)),
                         )
                         .child(resizable_panel().child(self.render_diff_pane(cx))),
                 ),
             )
+            .when(self.show_output, |el| {
+                el.child(self.render_output_drawer(cx))
+            })
             .child(self.render_footer(cx))
     }
 }
@@ -908,7 +1403,7 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1200.), px(760.)),
+                size(px(1280.), px(800.)),
                 cx,
             ))),
             ..Default::default()
