@@ -257,3 +257,252 @@ pub fn merge_trees(base: &Tree, target: &Tree, source: &Tree) -> Result<Tree, Ve
     }
     if conflicts.is_empty() { Ok(merged) } else { Err(conflicts.into_iter().collect()) }
 }
+
+/// True if `entry_path` matches a purged file path or directory prefix (case-insensitive).
+pub fn matches_purge_path(entry_path: &str, target: &str, dir_only: bool) -> bool {
+    let lower = entry_path.to_lowercase();
+    let target_lower = target.to_lowercase();
+    if dir_only {
+        lower.starts_with(&format!("{target_lower}/"))
+    } else {
+        lower == target_lower || lower.starts_with(&format!("{target_lower}/"))
+    }
+}
+
+pub struct PurgeRewrite {
+    pub new_heads: BTreeMap<String, Option<String>>,
+    pub new_objects: BTreeMap<String, ObjectRecord>,
+    pub commit_map: BTreeMap<String, String>,
+    pub reachable_ids: HashSet<String>,
+    pub removed_entries: usize,
+    pub rewritten_refs: usize,
+}
+
+/// Rewrite all reachable commits and trees removing `target`, preserving commit metadata and DAG shape.
+pub fn rewrite_history(
+    refs: &BTreeMap<String, Option<String>>,
+    objects: &BTreeMap<String, Object>,
+    target: &str,
+    dir_only: bool,
+) -> Result<PurgeRewrite> {
+    struct Ctx<'a> {
+        objects: &'a BTreeMap<String, Object>,
+        target: &'a str,
+        dir_only: bool,
+        tree_map: BTreeMap<String, String>,
+        commit_map: BTreeMap<String, String>,
+        visiting: HashSet<String>,
+        new_objects: BTreeMap<String, ObjectRecord>,
+        reachable_ids: HashSet<String>,
+        removed_entries: usize,
+    }
+
+    fn rewrite_commit(ctx: &mut Ctx<'_>, id: &str) -> Result<String> {
+        if let Some(mapped) = ctx.commit_map.get(id) {
+            return Ok(mapped.clone());
+        }
+        ensure!(ctx.visiting.insert(id.to_owned()), "commit cycle detected");
+        let Some(Object::Commit(commit)) = ctx.objects.get(id) else {
+            bail!("missing or invalid commit object: {id}");
+        };
+        let mut new_parents = Vec::with_capacity(commit.parents.len());
+        let mut parents_changed = false;
+        for parent in &commit.parents {
+            let rewritten = rewrite_commit(ctx, parent)?;
+            if rewritten != *parent {
+                parents_changed = true;
+            }
+            new_parents.push(rewritten);
+        }
+        let new_tree_id = if let Some(cached) = ctx.tree_map.get(&commit.tree) {
+            cached.clone()
+        } else {
+            let Some(Object::Tree(tree)) = ctx.objects.get(&commit.tree) else {
+                bail!("missing or invalid tree object: {}", commit.tree);
+            };
+            let mut filtered = Tree::new();
+            let mut removed_here = 0usize;
+            for (path, blob_id) in tree {
+                if matches_purge_path(path, ctx.target, ctx.dir_only) {
+                    removed_here += 1;
+                } else {
+                    filtered.insert(path.clone(), blob_id.clone());
+                }
+            }
+            ctx.removed_entries += removed_here;
+            let mapped_tree = if removed_here == 0 {
+                ctx.reachable_ids.insert(commit.tree.clone());
+                for blob_id in filtered.values() {
+                    ensure!(matches!(ctx.objects.get(blob_id), Some(Object::Blob(_))), "missing blob object: {blob_id}");
+                    ctx.reachable_ids.insert(blob_id.clone());
+                }
+                commit.tree.clone()
+            } else {
+                for blob_id in filtered.values() {
+                    ensure!(matches!(ctx.objects.get(blob_id), Some(Object::Blob(_))), "missing blob object: {blob_id}");
+                    ctx.reachable_ids.insert(blob_id.clone());
+                }
+                let record = Object::Tree(filtered).record()?;
+                let new_id = record.id.clone();
+                ctx.reachable_ids.insert(new_id.clone());
+                ctx.new_objects.entry(new_id.clone()).or_insert(record);
+                new_id
+            };
+            ctx.tree_map.insert(commit.tree.clone(), mapped_tree.clone());
+            mapped_tree
+        };
+        let tree_changed = new_tree_id != commit.tree;
+        let mapped_commit = if !parents_changed && !tree_changed {
+            ctx.reachable_ids.insert(id.to_owned());
+            id.to_owned()
+        } else {
+            let rewritten = Object::Commit(Commit {
+                tree: new_tree_id,
+                parents: new_parents,
+                author_id: commit.author_id.clone(),
+                username: commit.username.clone(),
+                display_name: commit.display_name.clone(),
+                timestamp: commit.timestamp,
+                message: commit.message.clone(),
+            })
+            .record()?;
+            let new_id = rewritten.id.clone();
+            ctx.reachable_ids.insert(new_id.clone());
+            ctx.new_objects.entry(new_id.clone()).or_insert(rewritten);
+            new_id
+        };
+        ctx.visiting.remove(id);
+        ctx.commit_map.insert(id.to_owned(), mapped_commit.clone());
+        Ok(mapped_commit)
+    }
+
+    let mut ctx = Ctx {
+        objects,
+        target,
+        dir_only,
+        tree_map: BTreeMap::new(),
+        commit_map: BTreeMap::new(),
+        visiting: HashSet::new(),
+        new_objects: BTreeMap::new(),
+        reachable_ids: HashSet::new(),
+        removed_entries: 0,
+    };
+
+    let mut new_heads = BTreeMap::new();
+    let mut rewritten_refs = 0usize;
+    for (branch, head) in refs {
+        let new_head = match head.as_deref() {
+            None => None,
+            Some(old_id) => {
+                let mapped = rewrite_commit(&mut ctx, old_id)?;
+                if mapped != old_id {
+                    rewritten_refs += 1;
+                }
+                Some(mapped)
+            }
+        };
+        new_heads.insert(branch.clone(), new_head);
+    }
+
+    Ok(PurgeRewrite {
+        new_heads,
+        new_objects: ctx.new_objects,
+        commit_map: ctx.commit_map,
+        reachable_ids: ctx.reachable_ids,
+        removed_entries: ctx.removed_entries,
+        rewritten_refs,
+    })
+}
+
+#[cfg(test)]
+mod purge_tests {
+    use super::*;
+
+    fn make_commit(tree_id: &str, parents: Vec<String>, message: &str) -> ObjectRecord {
+        Object::Commit(Commit {
+            tree: tree_id.into(),
+            parents,
+            author_id: "1".repeat(32),
+            username: "owner".into(),
+            display_name: "owner".into(),
+            timestamp: 1,
+            message: message.into(),
+        })
+        .record()
+        .unwrap()
+    }
+
+    #[test]
+    fn rewrite_history_strips_file_and_dir_and_drops_unreachable_secret_blob() {
+        let secret_blob = Object::Blob(b"TOP_SECRET=123".to_vec()).record().unwrap();
+        let keep_blob = Object::Blob(b"hello".to_vec()).record().unwrap();
+        let t1 = Object::Tree(BTreeMap::from([
+            (".env".into(), secret_blob.id.clone()),
+            ("README.md".into(), keep_blob.id.clone()),
+        ]))
+        .record()
+        .unwrap();
+        let c1 = make_commit(&t1.id, vec![], "init");
+        let t2 = Object::Tree(BTreeMap::from([
+            ("README.md".into(), keep_blob.id.clone()),
+            ("secrets/key.txt".into(), secret_blob.id.clone()),
+        ]))
+        .record()
+        .unwrap();
+        let c2 = make_commit(&t2.id, vec![c1.id.clone()], "add key");
+
+        let mut objects = BTreeMap::new();
+        for rec in [&secret_blob, &keep_blob, &t1, &c1, &t2, &c2] {
+            objects.insert(rec.id.clone(), rec.decode().unwrap());
+        }
+        let refs = BTreeMap::from([("main".into(), Some(c2.id.clone()))]);
+
+        let first = rewrite_history(&refs, &objects, ".env", false).unwrap();
+        assert_eq!(first.removed_entries, 1);
+        assert_eq!(first.rewritten_refs, 1);
+        assert!(first.reachable_ids.contains(&secret_blob.id));
+        assert!(!first.reachable_ids.contains(&c1.id));
+        assert!(!first.reachable_ids.contains(&c2.id));
+
+        for rec in first.new_objects.values() {
+            objects.insert(rec.id.clone(), rec.decode().unwrap());
+        }
+        let second = rewrite_history(&first.new_heads, &objects, "secrets", true).unwrap();
+        assert_eq!(second.removed_entries, 1);
+        assert!(!second.reachable_ids.contains(&secret_blob.id));
+        assert!(second.reachable_ids.contains(&keep_blob.id));
+    }
+
+    #[test]
+    fn rewrite_history_handles_merge_commit_and_empty_tree() {
+        let secret = Object::Blob(b"API_KEY=xyz".to_vec()).record().unwrap();
+        let t_secret = Object::Tree(BTreeMap::from([(".env".into(), secret.id.clone())]))
+            .record()
+            .unwrap();
+        let c1 = make_commit(&t_secret.id, vec![], "c1");
+        let c2 = make_commit(&t_secret.id, vec![c1.id.clone()], "c2");
+        let merge = make_commit(&t_secret.id, vec![c1.id.clone(), c2.id.clone()], "merge");
+
+        let mut objects = BTreeMap::new();
+        for rec in [&secret, &t_secret, &c1, &c2, &merge] {
+            objects.insert(rec.id.clone(), rec.decode().unwrap());
+        }
+        let refs = BTreeMap::from([
+            ("main".into(), Some(merge.id.clone())),
+            ("feat".into(), Some(c2.id.clone())),
+        ]);
+
+        let res = rewrite_history(&refs, &objects, ".env", false).unwrap();
+        assert_eq!(res.rewritten_refs, 2);
+        assert!(!res.reachable_ids.contains(&secret.id));
+        let new_main = res.new_heads["main"].as_ref().unwrap();
+        let Object::Commit(mc) = res.new_objects[new_main].decode().unwrap() else {
+            panic!("expected commit");
+        };
+        assert_eq!(mc.parents.len(), 2);
+        let Object::Tree(mt) = res.new_objects[&mc.tree].decode().unwrap() else {
+            panic!("expected tree");
+        };
+        assert!(mt.is_empty());
+    }
+}

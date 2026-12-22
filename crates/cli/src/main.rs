@@ -10,6 +10,8 @@ use std::{
     env, fs, io::{Read, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod ignore;
+mod purge;
 mod recovery;
 #[cfg(test)]
 mod resource_tests;
@@ -36,17 +38,50 @@ enum Command {
     Clone { repository: String, directory: PathBuf },
     Status,
     Recover,
-    Add { #[arg(required = true)] paths: Vec<String> },
+    Add {
+        /// Stage paths even if matched by .flowignore.
+        #[arg(short, long)]
+        force: bool,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    Ignore {
+        #[command(subcommand)]
+        command: Option<IgnoreCommand>,
+    },
+    /// Purge a sensitive file or directory from all history (owner + password required).
+    Purge {
+        path: String,
+    },
     Commit { #[arg(short, long)] message: String },
     Log,
     Branch { name: Option<String> },
     Switch { name: String },
+    Remote {
+        #[command(subcommand)]
+        command: Option<RemoteCommand>,
+    },
     Push,
     Pull,
     Pr {
         #[command(subcommand)]
         command: PrCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum RemoteCommand {
+    Show,
+    Add { repository: String },
+    Set { repository: String },
+}
+
+#[derive(Subcommand)]
+enum IgnoreCommand {
+    List,
+    Add { #[arg(required = true)] patterns: Vec<String> },
+    Remove { #[arg(required = true)] patterns: Vec<String> },
+    Check { path: String },
 }
 
 #[derive(Subcommand)]
@@ -181,6 +216,32 @@ impl Workspace {
             }
         }
         Ok(result)
+    }
+
+    fn resolve_entry(&self, path: &str) -> Result<(PathBuf, Option<fs::Metadata>)> {
+        validate_path(path)?;
+        let mut result = self.root.clone();
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            result.push(part);
+            match fs::symlink_metadata(&result) {
+                Ok(meta) => {
+                    if parts.peek().is_some() {
+                        validate_node(&meta, true)?;
+                    } else {
+                        validate_node(&meta, meta.is_dir())?;
+                        return Ok((result, Some(meta)));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if parts.peek().is_none() {
+                        return Ok((result, None));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok((result, None))
     }
 
     fn overlay_object(&self, id: &str, incoming: &BTreeMap<String, &ObjectRecord>, looked_up: &mut HashSet<String>) -> Result<Object> {
@@ -325,14 +386,19 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn validate_origin(origin: &Url) -> Result<()> {
+    let loopback = matches!(origin.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    ensure!((origin.scheme() == "https" || origin.scheme() == "http" && loopback)
+        && origin.username().is_empty() && origin.password().is_none()
+        && origin.path() == "/" && origin.query().is_none() && origin.fragment().is_none(),
+        "server must be an HTTPS origin or loopback HTTP origin");
+    Ok(())
+}
+
 struct Api { client: Client, origin: Url, token: String }
 impl Api {
     fn connect(origin: Url) -> Result<Self> {
-        let loopback = matches!(origin.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-        ensure!((origin.scheme() == "https" || origin.scheme() == "http" && loopback)
-            && origin.username().is_empty() && origin.password().is_none()
-            && origin.path() == "/" && origin.query().is_none() && origin.fragment().is_none(),
-            "server must be an HTTPS origin or loopback HTTP origin");
+        validate_origin(&origin)?;
         Ok(Self {
             client: Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(45)).build()?,
             origin, token: env::var("FORGE_TOKEN").context("set FORGE_TOKEN for the selected server")?,
@@ -370,6 +436,72 @@ fn repo_path(repository: &str) -> Result<String> {
         segment.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))),
         "repository must be owner/name");
     Ok(format!("/api/v1/repos/{repository}"))
+}
+
+fn normalize_add_path(raw: &str) -> Result<String> {
+    let normalized = raw.replace('\\', "/");
+    let mut s = normalized.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    if s == "." || s.is_empty() {
+        return Ok(String::new());
+    }
+    ensure!(!s.starts_with('/'), "use a repository-relative path (e.g. docs), not an absolute path: {raw}");
+    let trimmed = s.trim_end_matches('/');
+    if trimmed == "." || trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    validate_path(trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
+fn collect_dir_files(
+    w: &Workspace,
+    rel_dir: &str,
+    tree: &Tree,
+    flowignore: &ignore::FlowIgnore,
+    force: bool,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let dir_path = if rel_dir.is_empty() {
+        check_node(&w.root, true)?;
+        w.root.clone()
+    } else {
+        let (path, meta) = w.resolve_entry(rel_dir)?;
+        let meta = meta.context("directory not found")?;
+        validate_node(&meta, true)?;
+        path
+    };
+    let mut entries: Vec<_> = fs::read_dir(&dir_path)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 filename in directory"))?;
+        if name.eq_ignore_ascii_case(".forge") || name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        let is_dir = meta.is_dir();
+        validate_node(&meta, is_dir)?;
+        let child = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
+        if is_dir {
+            if !force && flowignore.is_ignored(&child, true) && !flowignore.may_unignore_inside(&child) {
+                let child_prefix = format!("{child}/");
+                if !tree.keys().any(|k| k.starts_with(&child_prefix)) {
+                    continue;
+                }
+            }
+            collect_dir_files(w, &child, tree, flowignore, force, out)?;
+        } else {
+            validate_path(&child)?;
+            if !force && !tree.contains_key(&child) && flowignore.is_ignored(&child, false) {
+                continue;
+            }
+            out.push(child);
+        }
+    }
+    Ok(())
 }
 
 fn download(w: &mut Workspace, api: &Api, want: &str) -> Result<Option<String>> {
@@ -411,7 +543,13 @@ fn run(args: Args) -> Result<()> {
         }
         Command::RepoCreate { name } => {
             let api = Api::connect(args.server)?;
-            let response: Value = api.send(Method::POST, "/api/v1/repos", Some(json!({"name":name})))?;
+            let response: Value = match api.send(Method::POST, "/api/v1/repos", Some(json!({"name":name}))) {
+                Ok(value) => value,
+                Err(error) if error.to_string().contains("401 Unauthorized") => {
+                    return Err(error.context("repo-create requires a web session token (PATs cannot create repos); create the repo in the web UI, then link with `flow remote add owner/name` or `flow clone owner/name <dir>`"));
+                }
+                Err(error) => return Err(error),
+            };
             println!("{response}");
         }
         Command::Clone { repository, directory } => {
@@ -451,18 +589,128 @@ fn run(args: Args) -> Result<()> {
                         }
                     }
                 }
-                Command::Add { paths } => {
+                Command::Add { force, paths } => {
                     let tree = w.tree(w.head())?;
-                    for path in paths {
-                        let file = w.file(&path)?;
-                        let id = match fs::symlink_metadata(&file) {
-                            Ok(_) => Some(w.write_object(&Object::Blob(read_bounded(&file, MAX_BLOB)?))?),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound && tree.contains_key(&path) => None,
-                            Err(err) => return Err(err.into()),
-                        };
+                    let flowignore = ignore::FlowIgnore::load(&w.root)?;
+                    let mut staged_updates: Vec<(String, Option<String>)> = Vec::new();
+                    for raw in paths {
+                        let rel = normalize_add_path(&raw)?;
+                        if rel.is_empty() {
+                            let mut files = Vec::new();
+                            collect_dir_files(&w, "", &tree, &flowignore, force, &mut files)?;
+                            let found: HashSet<&str> = files.iter().map(String::as_str).collect();
+                            for file_rel in &files {
+                                let file = w.file(file_rel)?;
+                                let id = w.write_object(&Object::Blob(read_bounded(&file, MAX_BLOB)?))?;
+                                staged_updates.push((file_rel.clone(), Some(id)));
+                            }
+                            for tracked in tree.keys() {
+                                if !found.contains(tracked.as_str()) {
+                                    staged_updates.push((tracked.clone(), None));
+                                }
+                            }
+                            continue;
+                        }
+                        let (target, meta) = w.resolve_entry(&rel)?;
+                        match meta {
+                            Some(meta) if meta.is_dir() => {
+                                let mut files = Vec::new();
+                                collect_dir_files(&w, &rel, &tree, &flowignore, force, &mut files)?;
+                                let prefix = format!("{rel}/");
+                                let found: HashSet<&str> = files.iter().map(String::as_str).collect();
+                                let tracked_under: Vec<_> = tree.keys().filter(|p| p.starts_with(&prefix)).cloned().collect();
+                                if !force && files.is_empty() && tracked_under.is_empty() {
+                                    if let Some((true, rule)) = flowignore.matched_rule(&rel, true) {
+                                        bail!("directory is ignored by .flowignore (use --force to stage): {rel} (rule: {rule})");
+                                    }
+                                    bail!("directory has no files to stage: {rel}");
+                                }
+                                for file_rel in &files {
+                                    let file = w.file(file_rel)?;
+                                    let id = w.write_object(&Object::Blob(read_bounded(&file, MAX_BLOB)?))?;
+                                    staged_updates.push((file_rel.clone(), Some(id)));
+                                }
+                                for tracked in tracked_under {
+                                    if !found.contains(tracked.as_str()) {
+                                        staged_updates.push((tracked, None));
+                                    }
+                                }
+                            }
+                            Some(_) => {
+                                if !force && !tree.contains_key(&rel) {
+                                    if let Some((true, rule)) = flowignore.matched_rule(&rel, false) {
+                                        bail!("path is ignored by .flowignore (use --force to stage): {rel} (rule: {rule})");
+                                    }
+                                }
+                                let id = w.write_object(&Object::Blob(read_bounded(&target, MAX_BLOB)?))?;
+                                staged_updates.push((rel, Some(id)));
+                            }
+                            None => {
+                                if tree.contains_key(&rel) {
+                                    staged_updates.push((rel, None));
+                                } else {
+                                    let prefix = format!("{rel}/");
+                                    let tracked_under: Vec<_> = tree.keys().filter(|p| p.starts_with(&prefix)).cloned().collect();
+                                    ensure!(!tracked_under.is_empty(), "path not found: {rel}");
+                                    for tracked in tracked_under {
+                                        staged_updates.push((tracked, None));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (path, id) in staged_updates {
                         w.state.staged.insert(path, id);
                     }
                     w.save()?;
+                }
+                Command::Ignore { command } => {
+                    match command {
+                        None | Some(IgnoreCommand::List) => {
+                            let lines = ignore::read_lines(&w.root)?;
+                            let active: Vec<_> = lines
+                                .into_iter()
+                                .map(|line| line.trim().to_owned())
+                                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                                .collect();
+                            if active.is_empty() {
+                                println!("no ignore patterns configured");
+                            } else {
+                                for pattern in active {
+                                    println!("{pattern}");
+                                }
+                            }
+                        }
+                        Some(IgnoreCommand::Add { patterns }) => {
+                            let (added, skipped) = ignore::add_patterns(&w.root, &patterns)?;
+                            for pattern in added {
+                                println!("ignored {pattern}");
+                            }
+                            for pattern in skipped {
+                                println!("already ignored {pattern}");
+                            }
+                        }
+                        Some(IgnoreCommand::Remove { patterns }) => {
+                            let (removed, missing) = ignore::remove_patterns(&w.root, &patterns)?;
+                            for pattern in removed {
+                                println!("removed {pattern}");
+                            }
+                            for pattern in missing {
+                                println!("not found {pattern}");
+                            }
+                        }
+                        Some(IgnoreCommand::Check { path }) => {
+                            let rel = normalize_add_path(&path)?;
+                            ensure!(!rel.is_empty(), "specify a path to check");
+                            let is_dir = path.ends_with('/') || path.ends_with('\\')
+                                || w.resolve_entry(&rel).ok().and_then(|(_, m)| m).is_some_and(|m| m.is_dir());
+                            let flowignore = ignore::FlowIgnore::load(&w.root)?;
+                            match flowignore.matched_rule(&rel, is_dir) {
+                                Some((true, rule)) => println!("ignored {rel} (rule: {rule})"),
+                                _ => println!("not ignored {rel}"),
+                            }
+                        }
+                    }
                 }
                 Command::Commit { message } => {
                     ensure!(!w.state.staged.is_empty(), "no staged changes");
@@ -519,12 +767,54 @@ fn run(args: Args) -> Result<()> {
                     after.branch = name;
                     w.checkout_transaction(recovery::Operation::Switch, after)?;
                 }
+                Command::Remote { command } => {
+                    match command {
+                        None | Some(RemoteCommand::Show) => match (&w.state.remote, &w.state.origin) {
+                            (Some(remote), Some(origin)) => println!("{origin} {remote}"),
+                            _ => println!("no remote configured"),
+                        },
+                        Some(RemoteCommand::Add { repository }) => {
+                            repo_path(&repository)?;
+                            validate_origin(&args.server)?;
+                            ensure!(w.state.remote.is_none() && w.state.origin.is_none(),
+                                "remote already configured; use `flow remote set <owner/name>` to replace");
+                            let origin = args.server.to_string();
+                            w.state.remote = Some(repository.clone());
+                            w.state.origin = Some(origin.clone());
+                            w.save()?;
+                            println!("Configured remote {repository} on {origin}");
+                        }
+                        Some(RemoteCommand::Set { repository }) => {
+                            repo_path(&repository)?;
+                            validate_origin(&args.server)?;
+                            let origin = args.server.to_string();
+                            if w.state.remote.as_deref() != Some(repository.as_str())
+                                || w.state.origin.as_deref() != Some(origin.as_str())
+                            {
+                                w.state.remote_heads.clear();
+                            }
+                            w.state.remote = Some(repository.clone());
+                            w.state.origin = Some(origin.clone());
+                            w.save()?;
+                            println!("Configured remote {repository} on {origin}");
+                        }
+                    }
+                }
+                Command::Purge { path } => {
+                    purge::run_purge(&mut w, args.server, &path)?;
+                }
                 Command::Push => {
                     let api = w.api(args.server)?;
                     let remote = w.remote()?;
                     let head = w.head().context("no commit to push")?.to_owned();
                     let expected = w.state.remote_heads.get(&w.state.branch).and_then(|x| x.as_deref());
                     let objects = w.upload_records(&head, expected)?;
+                    let local_author = "0".repeat(32);
+                    if objects.iter().any(|record| {
+                        matches!(record.decode(), Ok(Object::Commit(c)) if c.author_id == local_author && c.username == "local")
+                    }) {
+                        bail!("cannot push commits authored locally before linking a remote; link the remote first and re-commit with your FlowState identity");
+                    }
                     let _: Value = api.send(Method::POST, &format!("{remote}/sync/push"),
                         Some(json!({"ref":w.state.branch,"expected_head":expected,"new_head":head,"objects":objects})))?;
                     w.state.remote_heads.insert(w.state.branch.clone(), Some(head.clone()));
