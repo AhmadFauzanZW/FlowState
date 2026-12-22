@@ -389,6 +389,102 @@ impl Workspace {
     }
 }
 
+fn is_local_commit(commit: &Commit) -> bool {
+    commit.author_id.len() == 32
+        && commit.author_id.bytes().all(|b| b == b'0')
+        && commit.username == "local"
+}
+
+fn reauthor_local_commits(
+    head: &str,
+    objects: Vec<ObjectRecord>,
+    user: &User,
+) -> Result<(String, Vec<ObjectRecord>, Vec<ObjectRecord>, usize)> {
+    let mut record_map: BTreeMap<String, ObjectRecord> = BTreeMap::new();
+    let mut commits: BTreeMap<String, Commit> = BTreeMap::new();
+    for record in objects {
+        if let Ok(Object::Commit(commit)) = record.decode() {
+            commits.insert(record.id.clone(), commit);
+        }
+        record_map.insert(record.id.clone(), record);
+    }
+
+    // Iterative post-order DAG traversal bounded by record_map.len().
+    let mut stack: Vec<(String, bool)> = vec![(head.to_owned(), false)];
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut order: Vec<String> = Vec::new();
+    while let Some((id, expanded)) = stack.pop() {
+        if expanded {
+            order.push(id);
+            continue;
+        }
+        if !commits.contains_key(&id) || !visited.insert(id.clone()) {
+            continue;
+        }
+        stack.push((id.clone(), true));
+        if let Some(commit) = commits.get(&id) {
+            for parent in commit.parents.iter().rev() {
+                if commits.contains_key(parent) && !visited.contains(parent) {
+                    stack.push((parent.clone(), false));
+                }
+            }
+        }
+    }
+
+    let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut new_records: Vec<ObjectRecord> = Vec::new();
+    let mut rewritten_count = 0usize;
+    let mut removed_ids: HashSet<String> = HashSet::new();
+
+    for old_id in order {
+        let Some(orig) = commits.get(&old_id) else { continue };
+        let new_parents: Vec<String> = orig
+            .parents
+            .iter()
+            .map(|p| id_remap.get(p).cloned().unwrap_or_else(|| p.clone()))
+            .collect();
+        let parents_changed = new_parents != orig.parents;
+        let local = is_local_commit(orig);
+        if !local && !parents_changed {
+            continue;
+        }
+        let mut updated = orig.clone();
+        updated.parents = new_parents;
+        if local {
+            updated.author_id = user.id.clone();
+            updated.username = user.username.clone();
+            updated.display_name = user.display_name.clone();
+            rewritten_count += 1;
+        }
+        let new_rec = Object::Commit(updated).record()?;
+        if new_rec.id != old_id {
+            id_remap.insert(old_id.clone(), new_rec.id.clone());
+            removed_ids.insert(old_id);
+        }
+        new_records.push(new_rec);
+    }
+
+    // Drop old rewritten commit records and insert new records (deduplicated).
+    let mut final_map: BTreeMap<String, ObjectRecord> = BTreeMap::new();
+    for (id, rec) in record_map {
+        if !removed_ids.contains(&id) {
+            final_map.insert(id, rec);
+        }
+    }
+    for rec in &new_records {
+        final_map.insert(rec.id.clone(), rec.clone());
+    }
+
+    let mut bytes = 0usize;
+    for rec in final_map.values() {
+        charge_bytes(&mut bytes, rec.data.len(), MAX_TRANSFER)?;
+    }
+    ensure!(final_map.len() <= MAX_SYNC_OBJECTS, "push exceeds transfer limit");
+
+    let new_head = id_remap.get(head).cloned().unwrap_or_else(|| head.to_owned());
+    Ok((new_head, final_map.into_values().collect(), new_records, rewritten_count))
+}
+
 fn lock_workspace(meta: &Path) -> Result<fs::File> {
     let path = meta.join("workspace.lock");
     let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path);
@@ -781,16 +877,14 @@ fn run(args: Args) -> Result<()> {
                 }
             }
 
-            let local_author = "0".repeat(32);
             let mut cursor = w.head().map(str::to_owned);
             let mut steps = 0usize;
             while let Some(id) = cursor {
                 if steps >= 1000 { break; }
                 steps += 1;
                 if let Ok(commit) = w.commit(&id) {
-                    if commit.author_id == local_author && commit.username == "local" {
-                        println!("Warning: branch '{}' has commit(s) authored as 'local' before linking a remote; `flow push` will reject them.", w.state.branch);
-                        println!("For an unpushed initial commit: remove .forge/, run `flow connect`, re-add your files, commit, and push.");
+                    if is_local_commit(&commit) {
+                        println!("Note: branch '{}' has commit(s) authored as 'local'; `flow push` will automatically re-author them with your FlowState identity once FORGE_TOKEN is valid.", w.state.branch);
                         break;
                     }
                     cursor = commit.parents.first().cloned();
@@ -1279,17 +1373,33 @@ fn run(args: Args) -> Result<()> {
                     let head = w.head().context("no commit to push")?.to_owned();
                     let expected = w.state.remote_heads.get(&w.state.branch).and_then(|x| x.as_deref());
                     let objects = w.upload_records(&head, expected)?;
-                    let local_author = "0".repeat(32);
-                    if objects.iter().any(|record| {
-                        matches!(record.decode(), Ok(Object::Commit(c)) if c.author_id == local_author && c.username == "local")
-                    }) {
-                        bail!("cannot push commits authored locally before linking a remote; link the remote first and re-commit with your FlowState identity");
-                    }
+                    let has_local = objects.iter().any(|record| {
+                        matches!(record.decode(), Ok(Object::Commit(c)) if is_local_commit(&c))
+                    });
+                    let (push_head, push_objects, new_local_records, rewritten_count, reauthor_user) = if has_local {
+                        let user = api.send::<Identity>(Method::GET, "/api/v1/me", None)
+                            .context("cannot verify FORGE_TOKEN to re-author local commits (check token expiry, server URL, and repo:write scope)")?
+                            .user;
+                        let (nh, no, nr, cnt) = reauthor_local_commits(&head, objects, &user)?;
+                        (nh, no, nr, cnt, Some(user.username))
+                    } else {
+                        (head, objects, Vec::new(), 0, None)
+                    };
                     let _: Value = api.send(Method::POST, &format!("{remote}/sync/push"),
-                        Some(json!({"ref":w.state.branch,"expected_head":expected,"new_head":head,"objects":objects})))?;
-                    w.state.remote_heads.insert(w.state.branch.clone(), Some(head.clone()));
+                        Some(json!({"ref":w.state.branch,"expected_head":expected,"new_head":push_head,"objects":push_objects})))?;
+                    // Persist rewritten commit objects and updated branch head only after server accepts push.
+                    for record in new_local_records {
+                        w.write_object(&record.decode()?)?;
+                    }
+                    if rewritten_count > 0 {
+                        w.state.heads.insert(w.state.branch.clone(), Some(push_head.clone()));
+                        if let Some(username) = reauthor_user {
+                            println!("Re-authored {rewritten_count} local commit(s) as {username}");
+                        }
+                    }
+                    w.state.remote_heads.insert(w.state.branch.clone(), Some(push_head.clone()));
                     w.save()?;
-                    println!("Pushed {} to {head}", w.state.branch);
+                    println!("Pushed {} to {push_head}", w.state.branch);
                 }
                 Command::Pull => {
                     let api = w.api(args.server)?;

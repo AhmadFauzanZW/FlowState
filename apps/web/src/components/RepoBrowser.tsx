@@ -55,7 +55,19 @@ export default function RepoBrowser({ repository, token, canManage, onBack, onDe
   const [treeRevision, setTreeRevision] = useState(0);
   const [treeNotice, setTreeNotice] = useState("");
   const [cloneNotice, setCloneNotice] = useState("");
+  const [setupCopied, setSetupCopied] = useState("");
   const cloneCommand = `flow clone ${repository.owner}/${repository.name} ${repository.name}`;
+  const initSnippet = `flow init\nflow connect --repo ${fullName}\nflow add AGENTS.md CHANGELOG.md docs/\nflow commit -m "initial commit"\nflow push`;
+  const existingSnippet = `flow connect --repo ${fullName}\nflow push`;
+
+  async function copyText(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setSetupCopied(`Perintah ${label} disalin.`);
+    } catch {
+      setSetupCopied("Clipboard tidak tersedia. Salin perintah di atas secara manual.");
+    }
+  }
 
   async function copyCloneCommand() {
     try {
@@ -297,12 +309,46 @@ export default function RepoBrowser({ repository, token, canManage, onBack, onDe
       </div>
       {refsStatus === "error" && <p className="message error" role="alert">Daftar branch tidak dapat dimuat. <button type="button" className="text-button" onClick={refreshBranches}>Muat ulang branch</button></p>}
       <div className="explorer-workbench">
+        {!loading && browse && browse.head === null ? <section className="quick-setup" aria-labelledby="quick-setup-title">
+          <div className="quick-setup-head">
+            <Icon name="terminal" />
+            <div>
+              <h2 id="quick-setup-title">Mulai cepat: {fullName}</h2>
+              <p>{canWrite ? `Repositori ini masih kosong di branch ${branch}. Buat Token CLI Write untuk repo ini di menu Akses, lalu pilih salah satu cara di bawah.` : "Belum ada commit yang bisa kamu baca di branch ini."}</p>
+            </div>
+          </div>
+          {canWrite && <div className="quick-setup-blocks">
+            <div className="quick-setup-card">
+              <div className="quick-setup-card-head">
+                <h3>Buat workspace baru dari terminal</h3>
+                <button type="button" className="text-button" onClick={() => copyText(initSnippet, "buat repo baru")}>Salin</button>
+              </div>
+              <pre><code>{initSnippet}</code></pre>
+            </div>
+            <div className="quick-setup-card">
+              <div className="quick-setup-card-head">
+                <h3>Atau push workspace lokal yang sudah ada</h3>
+                <button type="button" className="text-button" onClick={() => copyText(existingSnippet, "push repo lokal")}>Salin</button>
+              </div>
+              <pre><code>{existingSnippet}</code></pre>
+              <p className="fine-print">Commit yang dibuat secara lokal sebelum terhubung remote akan otomatis diberi ulang identitas akunmu saat <code>flow push</code>.</p>
+            </div>
+            <div className="quick-setup-card">
+              <div className="quick-setup-card-head">
+                <h3>Atau clone repositori kosong</h3>
+                <button type="button" className="text-button" onClick={() => copyText(cloneCommand, "clone")}>Salin</button>
+              </div>
+              <pre><code>{cloneCommand}</code></pre>
+            </div>
+            {setupCopied && <p className="tree-status" role="status">{setupCopied}</p>}
+          </div>}
+        </section> : <>
         <nav className="browser-shell" aria-label="Tree folder dan file" aria-busy={loading}>
           <div className="browser-toolbar" ref={treeHeaderRef} tabIndex={-1}><span className="tree-root"><Icon name="folder" /> {repository.name}</span>{browse?.head && <span className="browser-head" title={browse.head}>Tree HEAD {browse.head.slice(0, 8)}</span>}</div>
           {treeNotice && <p className="tree-status" role="status">{treeNotice}</p>}
           {error && <p className="browser-message browser-error" role="alert">{error}</p>}
           {loading && <p className="browser-message" role="status">Memuat isi repo…</p>}
-          {!loading && browse && (browse.head === null ? <div className="browser-empty"><Icon name="folder" /><h2>Repo ini masih kosong.</h2><p>{canWrite ? `Buat commit pertama lewat CLI, lalu push ke branch ${branch} jika tidak dilindungi.` : "Belum ada commit yang bisa kamu baca di branch ini."}</p></div> : browse.entries.length === 0 ? <p className="browser-message">Belum ada file.</p> : <div className="browser-entries">{renderEntries(browse.entries)}</div>)}
+          {!loading && browse && (browse.entries.length === 0 ? <p className="browser-message">Belum ada file.</p> : <div className="browser-entries">{renderEntries(browse.entries)}</div>)}
         </nav>
         {selectedFile ? <section className="file-preview" aria-label={`Pratinjau ${selectedFile}`}>
           <div className="file-preview-heading"><div><p className="preview-label">Pratinjau file</p><m.h2 key={selectedFile} initial={reduced ? false : { opacity: .6, y: 3 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduced ? 0 : .16 }}>{selectedFile}</m.h2></div><button type="button" onClick={() => { setSelectedFile(""); setBlob(null); }} aria-label="Tutup pratinjau"><Icon name="close" /></button></div>
@@ -313,6 +359,7 @@ export default function RepoBrowser({ repository, token, canManage, onBack, onDe
           {currentBlob?.preview.kind === "unavailable" && <p className="browser-message">{currentBlob.preview.reason === "binary" ? "File biner tidak bisa ditampilkan sebagai teks." : "File terlalu besar untuk pratinjau."}</p>}
           {currentBlob && <p className="file-size">{new Intl.NumberFormat("id-ID").format(currentBlob.size)} byte</p>}
         </section> : <section className="preview-placeholder" aria-label="Pratinjau file"><Icon name="file" /><h2>Pilih file untuk mulai membaca.</h2><p>Folder tetap terbuka saat kamu membaca.<br />Pilih file dari tree untuk melihat isinya.</p><span>Snapshot branch <code>{branch}</code></span></section>}
+        </>}
       </div>
       </>}
     </section>
