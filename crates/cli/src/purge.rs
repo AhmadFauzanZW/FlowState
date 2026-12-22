@@ -50,7 +50,8 @@ pub(super) fn read_line_prompt(prompt: &str) -> Result<String> {
 }
 
 #[cfg(windows)]
-fn read_password_hidden(prompt: &str) -> Result<String> {
+pub(super) fn read_password_hidden(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal;
     type Handle = *mut std::ffi::c_void;
     const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
@@ -85,7 +86,12 @@ fn read_password_hidden(prompt: &str) -> Result<String> {
                 handle,
                 original: mode,
             })
+        } else if io::stderr().is_terminal() && io::stdin().is_terminal() {
+            bail!("failed to hide input on this terminal; use FORGE_TOKEN instead");
         } else {
+            if io::stderr().is_terminal() {
+                eprintln!("Warning: console echo control unavailable; input may be visible if typed interactively.");
+            }
             None
         }
     } else {
@@ -102,23 +108,124 @@ fn read_password_hidden(prompt: &str) -> Result<String> {
     Ok(password.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-#[cfg(not(windows))]
-fn read_password_hidden(prompt: &str) -> Result<String> {
-    use std::process::Command;
-    struct EchoGuard(bool);
-    impl Drop for EchoGuard {
+#[cfg(all(not(windows), any(target_os = "linux", target_os = "macos")))]
+pub(super) fn read_password_hidden(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal;
+    use std::os::fd::AsRawFd;
+
+    const TCSANOW: i32 = 0;
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 32],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+    #[cfg(target_os = "linux")]
+    const ECHO: u32 = 0o10;
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: u64,
+        c_oflag: u64,
+        c_cflag: u64,
+        c_lflag: u64,
+        c_cc: [u8; 20],
+        c_ispeed: u64,
+        c_ospeed: u64,
+    }
+    #[cfg(target_os = "macos")]
+    const ECHO: u64 = 0x8;
+
+    unsafe extern "C" {
+        fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
+    }
+
+    struct TermiosGuard {
+        fd: i32,
+        original: Termios,
+    }
+    impl Drop for TermiosGuard {
         fn drop(&mut self) {
-            if self.0 {
-                let _ = Command::new("stty").arg("echo").status();
+            unsafe {
+                let _ = tcsetattr(self.fd, TCSANOW, &self.original);
             }
         }
     }
-    let disabled = Command::new("stty").arg("-echo").status().is_ok_and(|s| s.success());
-    let guard = EchoGuard(disabled);
+
+    let stdin = io::stdin();
+    let guard = if stdin.is_terminal() {
+        let fd = stdin.as_raw_fd();
+        let mut term: Termios = unsafe { std::mem::zeroed() };
+        if unsafe { tcgetattr(fd, &mut term) } != 0 {
+            bail!("failed to read terminal settings to hide input");
+        }
+        let original = term;
+        term.c_lflag &= !ECHO;
+        if unsafe { tcsetattr(fd, TCSANOW, &term) } != 0 {
+            bail!("failed to disable terminal echo to hide input");
+        }
+        Some(TermiosGuard { fd, original })
+    } else {
+        None
+    };
+
     print!("{prompt}");
     io::stdout().flush()?;
     let mut password = String::new();
-    let res = io::stdin().lock().read_line(&mut password);
+    let res = stdin.lock().read_line(&mut password);
+    drop(guard);
+    println!();
+    res?;
+    Ok(password.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+#[cfg(all(not(windows), not(any(target_os = "linux", target_os = "macos"))))]
+pub(super) fn read_password_hidden(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal;
+    use std::process::Command;
+
+    struct EchoGuard {
+        stty: &'static str,
+        saved: String,
+    }
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(self.stty).arg(&self.saved).status();
+        }
+    }
+
+    let stdin = io::stdin();
+    let guard = if stdin.is_terminal() {
+        let stty = ["/bin/stty", "/usr/bin/stty"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .context("cannot locate stty to hide terminal input")?;
+        let out = Command::new(stty).arg("-g").output()?;
+        ensure!(out.status.success(), "failed to read terminal settings to hide input");
+        let saved = String::from_utf8(out.stdout)?.trim().to_owned();
+        ensure!(!saved.is_empty(), "empty terminal settings from stty -g");
+        let status = Command::new(stty).arg("-echo").status()?;
+        ensure!(status.success(), "failed to disable terminal echo to hide input");
+        Some(EchoGuard { stty, saved })
+    } else {
+        None
+    };
+
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut password = String::new();
+    let res = stdin.lock().read_line(&mut password);
     drop(guard);
     println!();
     res?;

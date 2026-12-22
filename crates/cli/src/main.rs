@@ -10,6 +10,7 @@ use std::{
     env, fs, io::{Read, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod credentials;
 mod ignore;
 mod purge;
 mod recovery;
@@ -34,6 +35,10 @@ enum Command {
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
     },
+    /// Verify and save a FlowState token in your OS credential store (outside `.forge/`).
+    Login,
+    /// Remove the saved FlowState token for the selected server from your OS credential store.
+    Logout,
     RepoCreate { name: String },
     /// Interactively connect this workspace to a FlowState server and remote repository.
     Connect {
@@ -549,14 +554,111 @@ fn validate_origin(origin: &Url) -> Result<()> {
     Ok(())
 }
 
+enum TokenSource {
+    Env,
+    Store,
+}
+
+impl TokenSource {
+    fn label(&self) -> &'static str {
+        match self {
+            TokenSource::Env => "FORGE_TOKEN environment variable",
+            TokenSource::Store => "saved credential store",
+        }
+    }
+}
+
+fn sanitize_terminal_text(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn read_env_token() -> Result<Option<String>> {
+    match env::var_os("FORGE_TOKEN") {
+        None => Ok(None),
+        Some(raw) => {
+            let text = raw
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("FORGE_TOKEN must be valid UTF-8"))?;
+            if text.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(
+                    credentials::validate_token(&text).context("invalid FORGE_TOKEN")?,
+                ))
+            }
+        }
+    }
+}
+
+fn resolve_token_opt(origin: &Url) -> Result<Option<(String, TokenSource)>> {
+    if let Some(token) = read_env_token()? {
+        return Ok(Some((token, TokenSource::Env)));
+    }
+    if let Some(token) = credentials::load_token(origin)? {
+        return Ok(Some((token, TokenSource::Store)));
+    }
+    Ok(None)
+}
+
+fn resolve_token(origin: &Url) -> Result<(String, TokenSource)> {
+    resolve_token_opt(origin)?.with_context(|| {
+        format!(
+            "no token configured for {}; run `flow login` or `flow connect`, or set FORGE_TOKEN",
+            origin.origin().ascii_serialization()
+        )
+    })
+}
+
+fn warn_if_env_token_overrides(saved_token: &str) {
+    match env::var_os("FORGE_TOKEN") {
+        Some(raw) => {
+            let differs = match raw.into_string() {
+                Ok(env_val) => !env_val.trim().is_empty() && env_val.trim() != saved_token,
+                Err(_) => true,
+            };
+            if differs {
+                println!("Warning: FORGE_TOKEN is currently set in this terminal and overrides your saved login.");
+                println!("Clear it so `flow` uses your saved credential:");
+                println!("  PowerShell: Remove-Item Env:FORGE_TOKEN");
+                println!("  Bash/Zsh:   unset FORGE_TOKEN");
+            }
+        }
+        None => {}
+    }
+}
+
+fn verify_and_save_token(origin: &Url, raw_token: &str) -> Result<()> {
+    let token = credentials::validate_token(raw_token)?;
+    let api = Api::with_token(origin.clone(), token.clone())?;
+    let id: Identity = api.send(Method::GET, "/api/v1/me", None)?;
+    let location = credentials::save_token(origin, &token)?;
+    println!(
+        "Verified and saved login as {} ({}) in {location}",
+        sanitize_terminal_text(&id.user.username),
+        sanitize_terminal_text(&id.user.display_name)
+    );
+    warn_if_env_token_overrides(&token);
+    Ok(())
+}
+
 struct Api { client: Client, origin: Url, token: String }
 impl Api {
-    fn connect(origin: Url) -> Result<Self> {
+    fn with_token(origin: Url, token: String) -> Result<Self> {
         validate_origin(&origin)?;
+        let token = credentials::validate_token(&token)?;
         Ok(Self {
             client: Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(45)).build()?,
-            origin, token: env::var("FORGE_TOKEN").context("set FORGE_TOKEN for the selected server")?,
+            origin,
+            token,
         })
+    }
+
+    fn connect(origin: Url) -> Result<Self> {
+        validate_origin(&origin)?;
+        let (token, _) = resolve_token(&origin)?;
+        Self::with_token(origin, token)
     }
 
     fn send<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<T> {
@@ -798,6 +900,31 @@ fn run(args: Args) -> Result<()> {
             Workspace::init(&root, None, None)?;
             println!("Initialized FlowState workspace");
         }
+        Command::Login => {
+            validate_origin(&args.server)?;
+            let origin_key = credentials::normalize_origin_key(&args.server)?;
+            println!("Logging in to {origin_key}");
+            if matches!(args.server.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+                println!("Hint: pass --server <url> or set FORGE_SERVER if this is not your server.");
+            }
+            let raw = purge::read_password_hidden("Paste FlowState token (hidden): ")?;
+            ensure!(!raw.trim().is_empty(), "token is required; aborted");
+            verify_and_save_token(&args.server, &raw)?;
+        }
+        Command::Logout => {
+            validate_origin(&args.server)?;
+            let origin_key = credentials::normalize_origin_key(&args.server)?;
+            if credentials::delete_token(&args.server)? {
+                println!("Removed saved login for {origin_key}");
+            } else {
+                println!("No saved login found for {origin_key}");
+            }
+            if env::var_os("FORGE_TOKEN").is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+                println!("Note: FORGE_TOKEN is still set in this terminal session.");
+                println!("  PowerShell: Remove-Item Env:FORGE_TOKEN");
+                println!("  Bash/Zsh:   unset FORGE_TOKEN");
+            }
+        }
         Command::Connect { repo } => {
             let root = env::current_dir()?;
             let in_workspace = root.ancestors().any(|p| p.join(".forge").is_dir());
@@ -824,7 +951,7 @@ fn run(args: Args) -> Result<()> {
                 server_input.trim().to_owned()
             };
             let origin = Url::parse(&origin_raw)
-                .with_context(|| format!("invalid server URL: {origin_raw}"))?;
+                .map_err(|_| anyhow::anyhow!("invalid server URL; enter a valid https:// or loopback http:// origin"))?;
             validate_origin(&origin)?;
 
             let repo_raw = if let Some(passed) = repo {
@@ -857,23 +984,47 @@ fn run(args: Args) -> Result<()> {
             w.save()?;
             println!("Linked remote {repo_raw} on {origin_str}");
 
-            match env::var("FORGE_TOKEN") {
-                Ok(token) if !token.trim().is_empty() => {
-                    match Api::connect(origin.clone())
+            let mut needs_prompt = false;
+            match resolve_token_opt(&origin) {
+                Ok(Some((existing_token, source))) => {
+                    match Api::with_token(origin.clone(), existing_token)
                         .and_then(|api| api.send::<Identity>(Method::GET, "/api/v1/me", None))
                     {
                         Ok(id) => println!(
-                            "Verified server connection as {} ({})",
-                            id.user.username, id.user.display_name
+                            "Verified server connection as {} ({}) via {}",
+                            sanitize_terminal_text(&id.user.username),
+                            sanitize_terminal_text(&id.user.display_name),
+                            source.label()
                         ),
-                        Err(err) => println!("Warning: could not verify FORGE_TOKEN against {origin_str}: {err:#}"),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            println!(
+                                "Warning: could not verify token from {} against {origin_str}: {err:#}",
+                                source.label()
+                            );
+                            if msg.contains("server returned 401 ") {
+                                needs_prompt = true;
+                            }
+                        }
                     }
                 }
-                _ => {
-                    println!("FORGE_TOKEN is not set in this terminal session (tokens are never saved to disk).");
-                    println!("Set it for this session, then run `flow connect` or `flow push`:");
-                    println!("  PowerShell: $env:FORGE_SERVER = \"{origin_str}\"; $env:FORGE_TOKEN = \"<your-pat>\"");
-                    println!("  Bash/Zsh:   export FORGE_SERVER=\"{origin_str}\" FORGE_TOKEN=\"<your-pat>\"");
+                Ok(None) => {
+                    println!(
+                        "No token configured for {}.",
+                        credentials::normalize_origin_key(&origin)?
+                    );
+                    needs_prompt = true;
+                }
+                Err(err) => {
+                    println!("Warning: could not read existing token: {err:#}");
+                }
+            }
+            if needs_prompt {
+                let raw = purge::read_password_hidden("Paste FlowState token (hidden, Enter to skip): ")?;
+                if raw.trim().is_empty() {
+                    println!("Skipped saving token. Run `flow login` or `flow connect` later, or set FORGE_TOKEN.");
+                } else if let Err(err) = verify_and_save_token(&origin, &raw) {
+                    println!("Warning: token was not saved: {err:#}");
                 }
             }
 
@@ -884,7 +1035,7 @@ fn run(args: Args) -> Result<()> {
                 steps += 1;
                 if let Ok(commit) = w.commit(&id) {
                     if is_local_commit(&commit) {
-                        println!("Note: branch '{}' has commit(s) authored as 'local'; `flow push` will automatically re-author them with your FlowState identity once FORGE_TOKEN is valid.", w.state.branch);
+                        println!("Note: branch '{}' has commit(s) authored as 'local'; `flow push` will automatically re-author them with your FlowState identity once your token is valid.", w.state.branch);
                         break;
                     }
                     cursor = commit.parents.first().cloned();
@@ -1378,7 +1529,7 @@ fn run(args: Args) -> Result<()> {
                     });
                     let (push_head, push_objects, new_local_records, rewritten_count, reauthor_user) = if has_local {
                         let user = api.send::<Identity>(Method::GET, "/api/v1/me", None)
-                            .context("cannot verify FORGE_TOKEN to re-author local commits (check token expiry, server URL, and repo:write scope)")?
+                            .context("cannot verify token to re-author local commits (run `flow login` or `flow connect`, and check token expiry, server URL, and repo:write scope)")?
                             .user;
                         let (nh, no, nr, cnt) = reauthor_local_commits(&head, objects, &user)?;
                         (nh, no, nr, cnt, Some(user.username))
@@ -1425,7 +1576,7 @@ fn run(args: Args) -> Result<()> {
                     };
                     println!("{}", serde_json::to_string_pretty(&response)?);
                 }
-                Command::Recover | Command::Init { .. } | Command::Connect { .. } | Command::RepoCreate { .. } | Command::Clone { .. } => unreachable!(),
+                Command::Recover | Command::Init { .. } | Command::Login | Command::Logout | Command::Connect { .. } | Command::RepoCreate { .. } | Command::Clone { .. } => unreachable!(),
             }
         }
     }
