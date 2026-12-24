@@ -7,6 +7,7 @@ import CodeContent from "./CodeContent";
 import RawFileActions from "./RawFileActions";
 import RepoCollaborators from "./RepoCollaborators";
 import RepoPullRequests, { RepoBranchSettings } from "./RepoPullRequests";
+import ConflictWorkspace from "./ConflictWorkspace";
 import { m } from "motion/react";
 import { useMotionPreference } from "./MotionEffects";
 
@@ -27,7 +28,7 @@ async function getJson<T>(url: string, token: string, signal: AbortSignal): Prom
 }
 
 export default function RepoBrowser({ repository, token, canManage, onBack, onDeleted, onRenamed }: Props) {
-  const [view, setView] = useState<"code" | "pulls" | "settings">("code");
+  const [view, setView] = useState<"code" | "pulls" | "conflicts" | "settings">("code");
   const [settingsView, setSettingsView] = useState<"general" | "collaborators" | "branches" | "danger">("collaborators");
   const [renameValue, setRenameValue] = useState(repository.name);
   const [renaming, setRenaming] = useState(false);
@@ -263,10 +264,13 @@ export default function RepoBrowser({ repository, token, canManage, onBack, onDe
         <nav className="repo-navigation" aria-label="Navigasi repo">
           <button type="button" aria-current={view === "code" ? "page" : undefined} onClick={() => { resetDeleteForm(); setView("code"); }}><Icon name="terminal" /> Code</button>
           <button type="button" aria-current={view === "pulls" ? "page" : undefined} onClick={() => { resetDeleteForm(); setView("pulls"); }}><Icon name="branch" /> Pull requests</button>
+          <button type="button" aria-current={view === "conflicts" ? "page" : undefined} onClick={() => { resetDeleteForm(); setView("conflicts"); }}><Icon name="grid" /> Konflik</button>
           {canManage && <button type="button" aria-current={view === "settings" ? "page" : undefined} onClick={() => setView("settings")}><Icon name="shield" /> Settings</button>}
         </nav>
       </header>
       {view === "pulls" ? <RepoPullRequests base={base} token={token} branches={branches} refsStatus={refsStatus} refreshBranches={refreshBranches} isOwner={canManage} canWrite={canWrite} onMerged={() => {
+        setSelectedFile(""); setBlob(null); setTreeRevision(current => current + 1);
+      }} /> : view === "conflicts" ? <ConflictWorkspace base={base} token={token} branches={branches} refsStatus={refsStatus} refreshBranches={refreshBranches} isOwner={canManage} onResolved={() => {
         setSelectedFile(""); setBlob(null); setTreeRevision(current => current + 1);
       }} /> : view === "settings" && canManage ? <div className="repo-settings">
         <nav className="repo-settings-nav" aria-label="Pengaturan repo">

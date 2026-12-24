@@ -22,7 +22,10 @@ mod account_invites;
 mod branch_protection;
 mod purge;
 mod releases;
+mod conflicts;
+mod conflicts_diff;
 mod repo_collaborators;
+mod telegram;
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]
@@ -38,6 +41,7 @@ struct App {
     release_downloads: Arc<Semaphore>,
     releases_dir: Option<std::path::PathBuf>,
     bootstrap_hash: Option<[u8; 32]>,
+    telegram: Option<Arc<telegram::TelegramConfig>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -164,6 +168,7 @@ fn bootstrap_config(value: std::result::Result<String, std::env::VarError>)
 async fn prepare_app(db: PgPool, bootstrap_hash: Option<[u8; 32]>)
     -> std::result::Result<App, &'static str> {
     let releases_dir = releases::parse_releases_dir(std::env::var("FORGE_RELEASES_DIR"))?;
+    let telegram = telegram::config_from_env()?.map(Arc::new);
     let app = App {
         db,
         bootstrap_hash,
@@ -171,6 +176,7 @@ async fn prepare_app(db: PgPool, bootstrap_hash: Option<[u8; 32]>)
         sync_jobs: Arc::new(Semaphore::new(4)),
         release_downloads: Arc::new(Semaphore::new(4)),
         releases_dir,
+        telegram,
     };
     let (has_accounts, has_admin): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM accounts), EXISTS(SELECT 1 FROM accounts WHERE is_installation_admin)"
@@ -262,6 +268,8 @@ async fn create_repo(State(app): State<App>, headers: HeaderMap, Json(body): Jso
         .bind(&owner).bind(&body.name).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO refs(owner,name,branch) VALUES($1,$2,'main')")
         .bind(&owner).bind(&body.name).execute(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::TEAM,"repo_created",
+        json!({"repo":format!("{owner}/{}",body.name),"actor":&owner}),None).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({"owner":owner,"name":body.name,"default_branch":"main"}))))
 }
@@ -308,6 +316,10 @@ async fn delete_repo(
     // Deleting them first also cascades pr_approvals and branch_rules.
     let deleted_prs = sqlx::query("DELETE FROM pull_requests WHERE owner=$1 AND name=$2")
         .bind(&owner).bind(&name).execute(&mut *tx).await?.rows_affected();
+    sqlx::query("DELETE FROM conflict_proposals WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM conflict_resolutions WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).execute(&mut *tx).await?;
     let deleted_refs = sqlx::query("DELETE FROM refs WHERE owner=$1 AND name=$2")
         .bind(&owner).bind(&name).execute(&mut *tx).await?.rows_affected();
     let deleted_objects = sqlx::query("DELETE FROM objects WHERE owner=$1 AND name=$2")
@@ -391,14 +403,18 @@ async fn rename_repo(
         .bind(&owner).bind(&name).execute(&mut *tx).await?;
 
     sqlx::query(
-        "INSERT INTO pull_requests(owner,name,number,source,target,title,merged_head,creator)
-         SELECT owner,$3,number,source,target,title,merged_head,creator
+        "INSERT INTO pull_requests(owner,name,number,source,target,title,merged_head,creator,status)
+         SELECT owner,$3,number,source,target,title,merged_head,creator,status
          FROM pull_requests WHERE owner=$1 AND name=$2"
     ).bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
     sqlx::query("UPDATE pr_approvals SET name=$3 WHERE owner=$1 AND name=$2")
         .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM pull_requests WHERE owner=$1 AND name=$2")
         .bind(&owner).bind(&name).execute(&mut *tx).await?;
+    sqlx::query("UPDATE conflict_proposals SET name=$3 WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
+    sqlx::query("UPDATE conflict_resolutions SET name=$3 WHERE owner=$1 AND name=$2")
+        .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
 
     sqlx::query("UPDATE repo_collaborators SET name=$3 WHERE owner=$1 AND name=$2")
         .bind(&owner).bind(&name).bind(&body.name).execute(&mut *tx).await?;
@@ -574,13 +590,16 @@ async fn create_pr(State(app): State<App>, headers: HeaderMap, Path((owner,name)
     let number: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(number),0)+1 FROM pull_requests WHERE owner=$1 AND name=$2")
         .bind(&owner).bind(&name).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO pull_requests(owner,name,number,source,target,title,creator) VALUES($1,$2,$3,$4,$5,$6,$7)")
-        .bind(&owner).bind(&name).bind(number).bind(&body.source).bind(&body.target).bind(&body.title).bind(actor).execute(&mut *tx).await?;
+        .bind(&owner).bind(&name).bind(number).bind(&body.source).bind(&body.target).bind(&body.title).bind(&actor).execute(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::TEAM,"pr_opened",json!({
+        "repo":format!("{owner}/{name}"),"actor":actor,"number":number,"title":&body.title,
+        "source":&body.source,"target":&body.target}),None).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(pr_json(number,body.source,body.target,body.title,None))))
+    Ok((StatusCode::CREATED, Json(pr_json(number,body.source,body.target,body.title,None,"open"))))
 }
-fn pr_json(number:i64,source:String,target:String,title:String,merged_head:Option<String>) -> Value {
+fn pr_json(number:i64,source:String,target:String,title:String,merged_head:Option<String>,status:&str) -> Value {
     json!({"number":number,"source":source,"target":target,"title":title,
-        "status":if merged_head.is_some() {"merged"} else {"open"},"merged_head":merged_head})
+        "status":status,"merged":status=="merged","merged_head":merged_head})
 }
 async fn list_pr(State(app): State<App>, headers: HeaderMap, Path((owner,name)): Path<(String,String)>) -> Result<impl IntoResponse> {
     repo_collaborators::content_actor(&app.db,&headers,&owner,&name,false).await?;
@@ -588,11 +607,11 @@ async fn list_pr(State(app): State<App>, headers: HeaderMap, Path((owner,name)):
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
     repo_collaborators::locked_content_actor(&mut tx,&headers,&owner,&name,false).await?;
-    let rows: Vec<(i64,String,String,String,Option<String>)> =
-        sqlx::query_as("SELECT number,source,target,title,merged_head FROM pull_requests WHERE owner=$1 AND name=$2 ORDER BY number DESC LIMIT 100")
+    let rows: Vec<(i64,String,String,String,Option<String>,String)> =
+        sqlx::query_as("SELECT number,source,target,title,merged_head,status FROM pull_requests WHERE owner=$1 AND name=$2 ORDER BY number DESC LIMIT 100")
         .bind(owner).bind(name).fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    let items: Vec<_> = rows.into_iter().map(|(num,source,target,title,head)|pr_json(num,source,target,title,head)).collect();
+    let items: Vec<_> = rows.into_iter().map(|(num,source,target,title,head,status)|pr_json(num,source,target,title,head,&status)).collect();
     Ok(Json(json!({"items":items})))
 }
 async fn read_ref(tx:&mut Transaction<'_,Postgres>,owner:&str,name:&str,branch:&str)->Result<Option<Option<String>>> {
@@ -612,7 +631,15 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let db = PgPoolOptions::new().max_connections(10).connect(&url).await.map_err(|_|"database connection failed")?;
     sqlx::migrate!().run(&db).await.map_err(|_|"database migration failed")?;
     // Empty databases must fail closed before opening an HTTP listener.
-    let app = app_router(prepare_app(db, bootstrap_hash).await?);
+    let state = prepare_app(db, bootstrap_hash).await?;
+    eprintln!("{}", json!({
+        "event": "telegram_config",
+        "team": state.telegram.as_ref().is_some_and(|config| config.enabled(telegram::TEAM)),
+        "admin": state.telegram.as_ref().is_some_and(|config| config.enabled(telegram::ADMIN)),
+        "links": state.telegram.as_ref().is_some_and(|_| std::env::var("FORGE_PUBLIC_URL").ok().is_some_and(|value| !value.trim().is_empty())),
+    }));
+    telegram::spawn_worker(state.clone());
+    let app = app_router(state);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener,app).await?;
     Ok(())
@@ -653,6 +680,13 @@ fn app_router(app: App) -> Router {
         .route("/api/v1/releases/scripts/{name}",get(releases::download_installer))
         .route("/api/v1/releases/{version}/{asset}",get(releases::download_asset))
         .layer(axum::middleware::map_response(releases::security_headers));
+    let conflicts_route = Router::new()
+        .route("/api/v1/repos/{owner}/{name}/conflicts",get(conflicts::get_workspace))
+        .route("/api/v1/repos/{owner}/{name}/conflicts/proposals",post(conflicts::submit_proposal))
+        .route("/api/v1/repos/{owner}/{name}/conflicts/proposals/{id}",get(conflicts::show_proposal))
+        .route("/api/v1/repos/{owner}/{name}/conflicts/resolve",post(conflicts::resolve))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(axum::middleware::map_response(setup_no_store));
     Router::new()
         .merge(invites)
         .merge(collaborators)
@@ -660,6 +694,7 @@ fn app_router(app: App) -> Router {
         .merge(purge_route)
         .merge(delete_repo_route)
         .merge(releases_routes)
+        .merge(conflicts_route)
         .route("/api/v1/setup/status",get(setup_status))
         .route("/api/v1/setup",post(setup).layer(axum::middleware::map_response(setup_no_store)))
         .route("/api/v1/tokens",get(list_tokens).post(create_token))
@@ -812,6 +847,8 @@ async fn push(State(app):State<App>,headers:HeaderMap,Path((owner,name)):Path<(S
     for record in body.objects { save_object(&mut tx,&owner,&name,&record).await?; }
     sqlx::query("INSERT INTO refs(owner,name,branch,head) VALUES($1,$2,$3,$4) ON CONFLICT(owner,name,branch) DO UPDATE SET head=EXCLUDED.head")
         .bind(&owner).bind(&name).bind(&body.r#ref).bind(&body.new_head).execute(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::TEAM,"push",json!({
+        "repo":format!("{owner}/{name}"),"actor":actor,"branch":&body.r#ref}),None).await?;
     tx.commit().await?;
     Ok(Json(json!({"ref":body.r#ref,"head":body.new_head})).into_response())
 }
@@ -892,16 +929,19 @@ async fn merge_pr(State(app):State<App>,headers:HeaderMap,Path((owner,name,numbe
     let _job = app.sync_jobs.try_acquire().map_err(|_| busy())?;
     let mut tx = lock_repo(&app,&owner,&name).await?;
     let actor = repo_collaborators::locked_content_actor(&mut tx,&headers,&owner,&name,true).await?;
-    let (source,target,title,merged_head,creator): (String,String,String,Option<String>,Option<String>) =
-        sqlx::query_as("SELECT source,target,title,merged_head,creator FROM pull_requests WHERE owner=$1 AND name=$2 AND number=$3")
+    let (source,target,title,merged_head,creator,status): (String,String,String,Option<String>,Option<String>,String) =
+        sqlx::query_as("SELECT source,target,title,merged_head,creator,status FROM pull_requests WHERE owner=$1 AND name=$2 AND number=$3")
         .bind(&owner).bind(&name).bind(number).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    if status == "superseded" {
+        return Err(ApiError(StatusCode::CONFLICT,"pr_superseded","pull request was superseded by a host resolution"));
+    }
+    if status == "merged" || merged_head.is_some() {
+        return Ok(Json(pr_json(number,source,target,title,merged_head,"merged")).into_response());
+    }
     let rule = branch_protection::rule(&mut tx,&owner,&name,&target).await?;
     let actor = branch_protection::merger(&mut tx,&headers,&owner,rule.as_ref(),actor).await?;
     if rule.is_none() && !body.is_empty() && !matches!(serde_json::from_slice::<Value>(&body), Ok(Value::Null)) {
         return Err(branch_protection::STALE_REVIEW);
-    }
-    if merged_head.is_some() {
-        return Ok(Json(pr_json(number,source,target,title,merged_head)).into_response());
     }
     let source_head = read_ref(&mut tx,&owner,&name,&source).await?.flatten().ok_or(MISSING)?;
     let target_head = read_ref(&mut tx,&owner,&name,&target).await?.ok_or(MISSING)?;
@@ -909,10 +949,20 @@ async fn merge_pr(State(app):State<App>,headers:HeaderMap,Path((owner,name,numbe
         let expected: branch_protection::Review = serde_json::from_slice(&body).map_err(|_| ApiError(StatusCode::BAD_REQUEST,"review_snapshot_required","open the pull request and supply its current review snapshot"))?;
         expected.validate(rule,&source_head,target_head.as_deref())?;
         let commit = read_commit(&mut tx,&owner,&name,&source_head).await?;
-        branch_protection::check_merge(&mut tx,rule,&branch_protection::Snapshot {
+        let checked = branch_protection::check_merge(&mut tx,rule,&branch_protection::Snapshot {
             owner:&owner,name:&name,number,source_head:&source_head,target_head:target_head.as_deref(),
             creator:creator.as_deref(),source_author:&commit.username,
-        }).await?;
+        }).await;
+        if let Err(error) = checked {
+            if error.1 == "review_required" {
+                drop(tx);
+                let key = format!("merge_blocked:{number}:{source_head}:{}:missing_approval", target_head.as_deref().unwrap_or("unborn"));
+                telegram::try_enqueue(&app,telegram::TEAM,"merge_blocked",json!({
+                    "repo":format!("{owner}/{name}"),"actor":actor,"number":number,"title":title,
+                    "reason":"missing_approval"}),Some(key)).await;
+            }
+            return Err(error);
+        }
     }
     let mut snapshot_checked = false;
     let merged = if let Some(target_head) = target_head {
@@ -934,7 +984,14 @@ async fn merge_pr(State(app):State<App>,headers:HeaderMap,Path((owner,name,numbe
                 let source_tree = read_tree(&mut tx,&owner,&name,&source_history[&source_head].tree).await?;
                 let merged_tree = match merge_trees(&base,&target_tree,&source_tree) {
                     Ok(tree) => tree,
-                    Err(paths) => return Ok((StatusCode::CONFLICT,Json(json!({"error":{"code":"merge_conflict","message":"pull request has conflicts; official conflict resolution is not available"},"paths":paths}))).into_response()),
+                    Err(paths) => {
+                        drop(tx);
+                        let key = format!("merge_blocked:{number}:{source_head}:{target_head}:conflict");
+                        telegram::try_enqueue(&app,telegram::TEAM,"merge_blocked",json!({
+                            "repo":format!("{owner}/{name}"),"actor":actor,"number":number,"title":title,
+                            "reason":"conflict"}),Some(key)).await;
+                        return Ok((StatusCode::CONFLICT,Json(json!({"error":{"code":"merge_conflict","message":"pull request has conflicts; open the conflict workspace to resolve them"},"paths":paths}))).into_response());
+                    }
                 };
                 snapshot_budget(&mut tx, &owner, &name, &merged_tree, &BTreeMap::new(),
                     &mut BTreeSet::new(), &mut BTreeMap::new(), INTERNAL).await?;
@@ -971,10 +1028,12 @@ async fn merge_pr(State(app):State<App>,headers:HeaderMap,Path((owner,name,numbe
     }
     sqlx::query("UPDATE refs SET head=$4 WHERE owner=$1 AND name=$2 AND branch=$3")
         .bind(&owner).bind(&name).bind(&target).bind(&merged).execute(&mut *tx).await?;
-    sqlx::query("UPDATE pull_requests SET merged_head=$4 WHERE owner=$1 AND name=$2 AND number=$3")
+    sqlx::query("UPDATE pull_requests SET merged_head=$4, status='merged' WHERE owner=$1 AND name=$2 AND number=$3")
         .bind(&owner).bind(&name).bind(number).bind(&merged).execute(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::TEAM,"pr_merged",json!({
+        "repo":format!("{owner}/{name}"),"actor":&actor,"number":number,"title":&title,"target":&target}),None).await?;
     tx.commit().await?;
-    Ok(Json(pr_json(number,source,target,title,Some(merged))).into_response())
+    Ok(Json(pr_json(number,source,target,title,Some(merged),"merged")).into_response())
 }
 
 
@@ -992,11 +1051,11 @@ async fn show_pr(State(app):State<App>, headers:HeaderMap, Path((owner,name,numb
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
     let actor = repo_collaborators::locked_content_actor(&mut tx,&headers,&owner,&name,false).await?;
-    let (source,target,title,merged_head,creator): (String,String,String,Option<String>,Option<String>) =
-        sqlx::query_as("SELECT source,target,title,merged_head,creator FROM pull_requests WHERE owner=$1 AND name=$2 AND number=$3")
+    let (source,target,title,merged_head,creator,status): (String,String,String,Option<String>,Option<String>,String) =
+        sqlx::query_as("SELECT source,target,title,merged_head,creator,status FROM pull_requests WHERE owner=$1 AND name=$2 AND number=$3")
         .bind(&owner).bind(&name).bind(number).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
-    let mut result = pr_json(number,source.clone(),target.clone(),title,merged_head.clone());
-    if merged_head.is_none() {
+    let mut result = pr_json(number,source.clone(),target.clone(),title,merged_head.clone(),&status);
+    if status == "open" && merged_head.is_none() {
         let source_head = read_ref(&mut tx,&owner,&name,&source).await?.flatten().ok_or(MISSING)?;
         let target_head = read_ref(&mut tx,&owner,&name,&target).await?.flatten();
         let source_commit = read_commit(&mut tx,&owner,&name,&source_head).await?;
@@ -1083,6 +1142,8 @@ async fn create_token(State(app): State<App>, headers: HeaderMap, Json(mut body)
     ).bind(&id[..32]).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&owner)
         .bind(name).bind(&body.scopes).bind(&body.repositories).bind(body.expires_in_days)
         .fetch_one(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::TEAM,"token_created",
+        json!({"actor":&owner,"name":name,"scopes":&body.scopes}),None).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, [("cache-control","no-store")], Json(json!({"token":metadata,"token_value":token}))))
 }
@@ -1098,8 +1159,13 @@ async fn list_tokens(State(app): State<App>, headers: HeaderMap) -> Result<impl 
 
 async fn revoke_token(State(app): State<App>, headers: HeaderMap, Path(token_id): Path<String>) -> Result<StatusCode> {
     let username = session_actor(&app, &headers).await?;
-    let deleted = sqlx::query("DELETE FROM personal_tokens WHERE username=$1 AND token_id=$2")
-        .bind(username).bind(token_id).execute(&app.db).await?;
-    if deleted.rows_affected() == 0 { return Err(MISSING); }
+    let mut tx = app.db.begin().await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "DELETE FROM personal_tokens WHERE username=$1 AND token_id=$2 RETURNING name")
+        .bind(&username).bind(&token_id).fetch_optional(&mut *tx).await?;
+    let Some(name) = name else { return Err(MISSING); };
+    telegram::enqueue(&mut *tx,&app,telegram::ADMIN,"token_revoked",
+        json!({"actor":username,"name":name}),None).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -12,6 +12,7 @@ use std::{
 
 mod credentials;
 mod ignore;
+mod mcp;
 mod purge;
 mod recovery;
 #[cfg(test)]
@@ -110,6 +111,13 @@ enum Command {
         #[command(subcommand)]
         command: PrCommand,
     },
+    /// Conflict workspace and JSON commands for tooling (no resolve/commit).
+    Conflict {
+        #[command(subcommand)]
+        command: ConflictCommand,
+    },
+    /// Run the read-only conflict workspace stdio MCP server (submit_proposal stores drafts only).
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -146,6 +154,47 @@ enum PrCommand {
     List,
     Show { number: i64 },
     Merge { number: i64 },
+}
+
+#[derive(Subcommand)]
+enum ConflictCommand {
+    /// Print the full conflict workspace JSON for a target branch.
+    Workspace {
+        #[arg(long)] repo: String,
+        #[arg(long)] target: String,
+        #[arg(long = "branch")] branch: Vec<String>,
+    },
+    /// Print candidate heads and changed paths for a target branch.
+    Candidates {
+        #[arg(long)] repo: String,
+        #[arg(long)] target: String,
+        #[arg(long = "branch")] branch: Vec<String>,
+    },
+    /// List target branches that have open pull requests (workspace keys).
+    Workspaces { #[arg(long)] repo: String },
+    /// Read one path at a branch ref (text preview or metadata).
+    Path {
+        #[arg(long)] repo: String,
+        #[arg(long = "ref")] reference: String,
+        #[arg(long)] path: String,
+    },
+    /// Read pull request metadata, review state and changed paths.
+    Pr { #[arg(long)] repo: String, #[arg(long)] number: i64 },
+    /// Print AI proposals stored for a target branch (preview text).
+    Proposals {
+        #[arg(long)] repo: String,
+        #[arg(long)] target: String,
+        #[arg(long = "branch")] branch: Vec<String>,
+    },
+    /// Print one AI proposal including full content.
+    Proposal { #[arg(long)] repo: String, #[arg(long)] id: String },
+    /// Submit an untrusted draft proposal; content is read from stdin.
+    SubmitProposal {
+        #[arg(long)] repo: String,
+        #[arg(long)] target: String,
+        #[arg(long)] path: String,
+        #[arg(long)] rationale: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,6 +735,130 @@ struct User { id: String, username: String, display_name: String }
 #[derive(Deserialize)]
 struct Identity { user: User }
 
+fn encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn conflict_workspace_path(target: &str, branches: &[String]) -> Result<String> {
+    validate_branch(target)?;
+    let mut query = format!("?target={}", encode_query(target));
+    for branch in branches {
+        validate_branch(branch)?;
+        ensure!(branch != target, "branch must differ from target");
+        query.push_str("&branch=");
+        query.push_str(&encode_query(branch));
+    }
+    Ok(query)
+}
+
+fn run_conflict(origin: Url, command: ConflictCommand) -> Result<()> {
+    let api = Api::connect(origin)?;
+    let print = |value: &Value| -> Result<()> { println!("{}", serde_json::to_string_pretty(value)?); Ok(()) };
+    match command {
+        ConflictCommand::Workspace { repo, target, branch } => {
+            let base = repo_path(&repo)?;
+            let query = conflict_workspace_path(&target, &branch)?;
+            let value: Value = api.send(Method::GET, &format!("{base}/conflicts{query}"), None)?;
+            print(&value)?;
+        }
+        ConflictCommand::Candidates { repo, target, branch } => {
+            let base = repo_path(&repo)?;
+            let query = conflict_workspace_path(&target, &branch)?;
+            let value: Value = api.send(Method::GET, &format!("{base}/conflicts{query}"), None)?;
+            let output = json!({
+                "repo": value.get("repo").cloned().unwrap_or(Value::Null),
+                "target": value.get("target").cloned().unwrap_or(Value::Null),
+                "target_head": value.get("target_head").cloned().unwrap_or(Value::Null),
+                "common_base": value.get("common_base").cloned().unwrap_or(Value::Null),
+                "candidates": value.get("candidates").cloned().unwrap_or(json!([])),
+            });
+            print(&output)?;
+        }
+        ConflictCommand::Workspaces { repo } => {
+            let base = repo_path(&repo)?;
+            let response: Value = api.send(Method::GET, &format!("{base}/prs"), None)?;
+            let mut by_target: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            if let Some(items) = response.get("items").and_then(Value::as_array) {
+                for pr in items {
+                    if pr.get("status").and_then(Value::as_str) != Some("open") {
+                        continue;
+                    }
+                    let Some(target) = pr.get("target").and_then(Value::as_str) else { continue; };
+                    by_target.entry(target.to_owned()).or_default().push(pr.clone());
+                }
+            }
+            let workspaces: Vec<Value> = by_target
+                .into_iter()
+                .map(|(target, open_prs)| json!({"target": target, "open_prs": open_prs}))
+                .collect();
+            print(&json!({"repository": repo, "workspaces": workspaces}))?;
+        }
+        ConflictCommand::Path { repo, reference, path } => {
+            let base = repo_path(&repo)?;
+            validate_branch(&reference)?;
+            validate_path(&path)?;
+            let value: Value = api.send(
+                Method::GET,
+                &format!("{base}/blob?ref={}&path={}", encode_query(&reference), encode_query(&path)),
+                None,
+            )?;
+            print(&value)?;
+        }
+        ConflictCommand::Pr { repo, number } => {
+            let base = repo_path(&repo)?;
+            let value: Value = api.send(Method::GET, &format!("{base}/prs/{number}"), None)?;
+            print(&value)?;
+        }
+        ConflictCommand::Proposals { repo, target, branch } => {
+            let base = repo_path(&repo)?;
+            let query = conflict_workspace_path(&target, &branch)?;
+            let value: Value = api.send(Method::GET, &format!("{base}/conflicts{query}"), None)?;
+            let output = json!({
+                "repo": value.get("repo").cloned().unwrap_or(Value::Null),
+                "target": value.get("target").cloned().unwrap_or(Value::Null),
+                "proposals": value.get("proposals").cloned().unwrap_or(json!([])),
+            });
+            print(&output)?;
+        }
+        ConflictCommand::Proposal { repo, id } => {
+            let base = repo_path(&repo)?;
+            ensure!(
+                id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "proposal id must be 32 hex characters"
+            );
+            let value: Value = api.send(Method::GET, &format!("{base}/conflicts/proposals/{id}"), None)?;
+            print(&value)?;
+        }
+        ConflictCommand::SubmitProposal { repo, target, path, rationale } => {
+            let base = repo_path(&repo)?;
+            validate_branch(&target)?;
+            validate_path(&path)?;
+            let rationale = rationale.unwrap_or_default();
+            ensure!(rationale.len() <= 2000 && !rationale.contains('\0'), "rationale must be at most 2000 characters");
+            let mut data = Vec::new();
+            {
+                let stdin = std::io::stdin();
+                stdin.lock().take((1024 * 1024 + 1) as u64).read_to_end(&mut data)?;
+            }
+            ensure!(data.len() <= 1024 * 1024, "proposal content exceeds 1 MiB text limit");
+            let content = String::from_utf8(data).context("proposal content must be UTF-8 text")?;
+            ensure!(!content.contains('\0'), "proposal content must be text without NUL bytes");
+            let body = json!({"target": target, "path": path, "content": content, "rationale": rationale});
+            let value: Value = api.send(Method::POST, &format!("{base}/conflicts/proposals"), Some(body))?;
+            print(&value)?;
+        }
+    }
+    Ok(())
+}
+
 fn repo_path(repository: &str) -> Result<String> {
     let segments: Vec<_> = repository.split('/').collect();
     ensure!(segments.len() == 2 && segments.iter().all(|segment| !segment.is_empty() && segment.len() <= 64 &&
@@ -1068,6 +1241,12 @@ fn run(args: Args) -> Result<()> {
             after.heads.insert("main".into(), head);
             w.checkout_transaction(recovery::Operation::Clone, after)?;
             println!("Cloned into {:?}", directory);
+        }
+        Command::Conflict { command } => {
+            run_conflict(args.server, command)?;
+        }
+        Command::Mcp => {
+            mcp::serve(args.server.as_str())?;
         }
         Command::Recover => {
             let mut w = Workspace::open_recovery()?;
@@ -1576,7 +1755,7 @@ fn run(args: Args) -> Result<()> {
                     };
                     println!("{}", serde_json::to_string_pretty(&response)?);
                 }
-                Command::Recover | Command::Init { .. } | Command::Login | Command::Logout | Command::Connect { .. } | Command::RepoCreate { .. } | Command::Clone { .. } => unreachable!(),
+                Command::Recover | Command::Init { .. } | Command::Login | Command::Logout | Command::Connect { .. } | Command::RepoCreate { .. } | Command::Clone { .. } | Command::Conflict { .. } | Command::Mcp => unreachable!(),
             }
         }
     }

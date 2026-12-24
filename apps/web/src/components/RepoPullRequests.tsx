@@ -6,14 +6,18 @@ type Props = BranchList & { base: string; token: string; isOwner: boolean; canWr
 type RuleInput = { minimum_approvals: number; reviewers: string[]; mergers: string[] };
 type Rule = RuleInput & { revision: string };
 type Review = { source_head: string; target_head: string | null; rule_revision: string; minimum_approvals: number; approval_count: number; legacy: boolean; can_approve: boolean; can_merge: boolean };
-type Pr = { number: number; title: string; source: string; target: string; status: "open" | "merged"; changed_paths?: string[]; review?: Review };
+type Pr = { number: number; title: string; source: string; target: string; status: "open" | "merged" | "superseded"; changed_paths?: string[]; review?: Review };
+function statusLabel(status: Pr["status"]) {
+  return status === "open" ? "Terbuka" : status === "merged" ? "Digabung" : "Superseded";
+}
 function message(error: unknown) {
   if (error instanceof ApiRequestError) {
     switch (error.code) {
       case "stale_review": return "Commit atau aturan branch berubah. Muat versi terbaru sebelum melanjutkan.";
       case "review_required": return "Approval untuk versi ini belum cukup. Muat ulang detail untuk melihat jumlah terbaru.";
-      case "merge_conflict": return "Merge diblokir karena ada konflik. Alur resolusi resmi belum tersedia.";
-      case "ambiguous_merge_base": return "Merge diblokir karena server tidak menemukan satu dasar merge yang pasti.";
+      case "merge_conflict": return "Merge diblokir karena ada konflik. Buka tab Konflik untuk resolusi oleh pemilik repo.";
+      case "ambiguous_merge_base": return "Merge diblokir karena server tidak menemukan satu dasar merge yang pasti. Buka tab Konflik.";
+      case "pr_superseded": return "PR ini sudah digantikan oleh resolusi host dan tidak dapat di-merge.";
       case "premerged_source": return "Branch terlindungi tidak menerima riwayat merge lokal yang belum ada di branch tujuan.";
       case "protected_branch": return "Aksi ini ditolak oleh aturan branch. Periksa apakah akunmu ditunjuk sebagai reviewer atau merger.";
     }
@@ -229,14 +233,14 @@ export default function RepoPullRequests({ base, token, branches, refsStatus, re
     {error && <p role="alert" className="message error">{error}</p>}
     {notice && <p role="status" className="message success">{notice}</p>}
     {!creating && !selected && (items === null ? (!error && <p role="status">Memuat PR…</p>) : items.length === 0 ? <p className="fine-print">Belum ada PR.</p> : <ul className="invite-list">{items.map(pr => <li className="token-row" key={pr.number}>
-      <div><strong>#{pr.number} {pr.title}</strong><p>{pr.source} → {pr.target} · {pr.status === "open" ? "Terbuka" : "Digabung"}</p></div>
+      <div><strong>#{pr.number} {pr.title}</strong><p>{pr.source} → {pr.target} · {statusLabel(pr.status)}</p></div>
       <button type="button" className="text-button" disabled={busy} onClick={() => perform(() => detail(pr.number))}>Lihat #{pr.number}</button>
     </li>)}</ul>)}
     {selected && <div className="pr-review-content">
       <div className="repo-section-heading"><p><code>{selected.source}</code> → <code>{selected.target}</code></p>
         <button type="button" className="text-button" disabled={busy} onClick={() => perform(() => detail(selected.number))}>Muat versi terbaru</button>
       </div>
-      {selected.status === "merged" ? <p>Sudah digabung.</p> : <>
+      {selected.status === "merged" ? <p>Sudah digabung.</p> : selected.status === "superseded" ? <p>PR ini digantikan oleh komit resolusi host (superseded) dan tidak dapat di-merge lagi.</p> : <>
         {review && <><p><strong>{review.approval_count}/{review.minimum_approvals} approval</strong></p>
           <details className="review-commits"><summary>Commit yang diperiksa</summary><dl className="branch-rule-summary">
             <div><dt>Source</dt><dd><code>{review.source_head}</code></dd></div>

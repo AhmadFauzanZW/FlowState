@@ -419,7 +419,7 @@ pub(super) async fn review_file(
         .execute(&mut *tx)
         .await?;
     repo_collaborators::locked_content_actor(&mut tx, &headers, &owner, &name, false).await?;
-    let (source,target): (String,String) = sqlx::query_as("SELECT source,target FROM pull_requests WHERE (owner,name,number)=($1,$2,$3) AND merged_head IS NULL")
+    let (source,target): (String,String) = sqlx::query_as("SELECT source,target FROM pull_requests WHERE (owner,name,number)=($1,$2,$3) AND status='open'")
         .bind(&owner).bind(&name).bind(number).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
     let rule = rule(&mut tx, &owner, &name, &target)
         .await?
@@ -460,7 +460,7 @@ pub(super) async fn approve(
     if session_at(&mut *tx, &headers).await? != actor {
         return Err(MISSING);
     }
-    let (source,target,creator): (String,String,Option<String>) = sqlx::query_as("SELECT source,target,creator FROM pull_requests WHERE (owner,name,number)=($1,$2,$3) AND merged_head IS NULL")
+    let (source,target,title,creator): (String,String,String,Option<String>) = sqlx::query_as("SELECT source,target,title,creator FROM pull_requests WHERE (owner,name,number)=($1,$2,$3) AND status='open'")
         .bind(&owner).bind(&name).bind(number).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
     let creator = creator.ok_or(LEGACY_PR)?;
     let rule = rule(&mut tx, &owner, &name, &target)
@@ -486,7 +486,9 @@ pub(super) async fn approve(
     }
     sqlx::query("INSERT INTO pr_approvals (owner,name,number,username,source_head,target_head,rule_revision) VALUES ($1,$2,$3,$4,$5,$6,$7)
         ON CONFLICT (owner,name,number,username) DO UPDATE SET source_head=EXCLUDED.source_head,target_head=EXCLUDED.target_head,rule_revision=EXCLUDED.rule_revision")
-        .bind(owner).bind(name).bind(number).bind(actor).bind(source_head).bind(target_head).bind(rule.revision).execute(&mut *tx).await?;
+        .bind(&owner).bind(&name).bind(number).bind(&actor).bind(&source_head).bind(&target_head).bind(rule.revision).execute(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::TEAM,"pr_approval",
+        json!({"repo":format!("{owner}/{name}"),"actor":actor,"number":number,"title":title}),None).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -146,7 +146,7 @@ pub(super) async fn put(
         .bind(&owner)
         .bind(&name)
         .bind(&username)
-        .bind(body.role)
+        .bind(&body.role)
         .bind(&secret()[..32])
         .execute(&mut *tx)
         .await?
@@ -154,6 +154,8 @@ pub(super) async fn put(
         if inserted == 0 {
             return Err(MISSING);
         }
+        telegram::enqueue(&mut *tx,&app,telegram::ADMIN,"collaborator_invited",json!({
+            "repo":format!("{owner}/{name}"),"actor":owner,"username":username,"role":body.role}),None).await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -178,7 +180,9 @@ pub(super) async fn revoke(
         return Err(MISSING);
     }
     sqlx::query("DELETE FROM pr_approvals WHERE (owner,name,username)=($1,$2,$3)")
-        .bind(owner).bind(name).bind(username).execute(&mut *tx).await?;
+        .bind(&owner).bind(&name).bind(&username).execute(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::ADMIN,"collaborator_revoked",json!({
+        "repo":format!("{owner}/{name}"),"actor":owner,"username":&username}),None).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -229,16 +233,26 @@ pub(super) async fn accept(
         "UPDATE repo_collaborators SET accepted=true
         WHERE (owner,name,username,invite_id)=($1,$2,$3,$4) AND NOT accepted",
     )
-    .bind(owner)
-    .bind(name)
-    .bind(username)
-    .bind(body.invite_id)
+    .bind(&owner)
+    .bind(&name)
+    .bind(&username)
+    .bind(&body.invite_id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if updated == 0 {
         return Err(MISSING);
     }
+    let role: String = sqlx::query_scalar(
+        "SELECT role FROM repo_collaborators WHERE (owner,name,username)=($1,$2,$3)",
+    )
+    .bind(&owner)
+    .bind(&name)
+    .bind(&username)
+    .fetch_one(&mut *tx)
+    .await?;
+    telegram::enqueue(&mut *tx,&app,telegram::ADMIN,"collaborator_accepted",json!({
+        "repo":format!("{owner}/{name}"),"actor":&username,"role":role}),None).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

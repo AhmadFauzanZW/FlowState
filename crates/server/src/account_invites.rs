@@ -72,6 +72,8 @@ pub(super) async fn register(
     if inserted == 0 {
         return Err(CONFLICT);
     }
+    telegram::enqueue(&mut *tx,&app,telegram::ADMIN,"self_registered",
+        json!({"username":&body.username}),None).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({"username":body.username}))))
 }
@@ -149,7 +151,9 @@ pub(super) async fn create(
     let invite: Value = sqlx::query_scalar(
         "INSERT INTO account_invites(invite_id,username,hash,expires_at) VALUES($1,$2,$3,clock_timestamp()+interval '24 hours')
          RETURNING jsonb_build_object('invite_id',invite_id,'username',username,'expires_at',expires_at)"
-    ).bind(&id[..32]).bind(body.username).bind(Sha256::digest(code.as_bytes()).to_vec()).fetch_one(&mut *tx).await?;
+    ).bind(&id[..32]).bind(&body.username).bind(Sha256::digest(code.as_bytes()).to_vec()).fetch_one(&mut *tx).await?;
+    telegram::enqueue(&mut *tx,&app,telegram::ADMIN,"account_invite_created",
+        json!({"actor":&actor,"username":&body.username}),None).await?;
     tx.commit().await?;
     Ok((
         StatusCode::CREATED,
@@ -231,6 +235,8 @@ pub(super) async fn redeem(
     if inserted == 0 {
         return Err(UNAVAILABLE);
     }
+    telegram::enqueue(&mut *tx,&app,telegram::ADMIN,"account_invite_redeemed",
+        json!({"username":&body.username}),None).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({"username":body.username}))))
 }

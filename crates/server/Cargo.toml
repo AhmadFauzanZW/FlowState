@@ -17,6 +17,7 @@ sha2 = "0.10"
 # Constant-time bootstrap digest comparison; already present transitively in Cargo.lock.
 subtle = "2.6"
 hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 forge-core = { path = "../core" }
 
 [dev-dependencies]
